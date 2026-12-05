@@ -56,6 +56,8 @@ def fetch_binance_ohlcv(
         "enableRateLimit": True,
         "options": {"defaultType": "spot"},
     })
+    # Binance documents this host for unauthenticated public market-data endpoints.
+    exchange.urls["api"]["public"] = "https://data-api.binance.vision/api/v3"
     interval_ms = exchange.parse_timeframe(timeframe) * 1000
     if since:
         start = pd.Timestamp(since)
