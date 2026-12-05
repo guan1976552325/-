@@ -1,0 +1,50 @@
+name: one-shot-paper-prediction
+
+on:
+  push:
+    branches: ["feat/crypto-quantlab-v1"]
+    paths:
+      - ".github/workflows/paper-predict.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  paper-prediction:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install project
+        run: |
+          python -m pip install --upgrade pip
+          pip install .
+      - name: Download Binance history, train and walk-forward validate
+        run: |
+          crypto-quant research \
+            --symbols BTC/USDT ETH/USDT SOL/USDT \
+            --download \
+            --limit 5000 \
+            --model both \
+            --folds 3 \
+            --capital 10000 \
+            --output results/paper_research.json
+      - name: Make one-shot paper predictions from latest completed candles
+        run: |
+          crypto-quant paper \
+            --symbols BTC/USDT ETH/USDT SOL/USDT \
+            --once \
+            --log results/paper_signals.csv
+      - name: Save research, predictions and model artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: binance-paper-prediction
+          path: |
+            results/paper_research.json
+            results/paper_signals.csv
+            models/*.joblib
+          retention-days: 7
