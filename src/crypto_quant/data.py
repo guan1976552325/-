@@ -72,12 +72,14 @@ def fetch_binance_ohlcv(
         # Call the raw spot kline endpoint directly: unified fetch_ohlcv loads
         # every Binance market family (including futures), which is blocked
         # in some regions even when public spot klines are available.
-        batch = exchange.public_get_klines({
-            "symbol": symbol.replace("/", ""),
-            "interval": timeframe,
-            "startTime": cursor,
-            "limit": batch_limit,
-        })
+        batch = [
+            row[:6] for row in exchange.public_get_klines({
+                "symbol": symbol.replace("/", ""),
+                "interval": timeframe,
+                "startTime": cursor,
+                "limit": batch_limit,
+            })
+        ]
         if not batch:
             break
         rows.extend(batch)
