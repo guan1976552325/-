@@ -2,6 +2,8 @@
 import numpy as np
 import pandas as pd
 
+from .data import FIVE_MINUTES
+
 FEATURE_COLUMNS = [
     "ret_1", "ret_3", "ret_6", "ret_12", "ret_24",
     "ema_gap_6_24", "ema_gap_12_48", "rsi_14",
@@ -39,7 +41,7 @@ def make_features(candles: pd.DataFrame) -> pd.DataFrame:
     open_price = pd.to_numeric(data["open"], errors="coerce").astype("float64")
     volume = pd.to_numeric(data["volume"], errors="coerce").astype("float64")
 
-    close_times = timestamp + pd.Timedelta(minutes=5)
+    close_times = timestamp + FIVE_MINUTES
     returns = close.pct_change()
     fast_ema_6 = close.ewm(span=6, adjust=False).mean()
     slow_ema_24 = close.ewm(span=24, adjust=False).mean()
@@ -56,7 +58,7 @@ def make_features(candles: pd.DataFrame) -> pd.DataFrame:
 
     candle_range = (high - low).replace(0, np.nan)
     hour = timestamp.dt.hour + timestamp.dt.minute / 60.0
-    weekday = timestamp.dt.dayofweek
+    weekday = timestamp.dt.day_of_week
     gap_15m, ret_15m = _higher_timeframe_features(
         close, close_times, "15min", 4, 16, 1
     )
@@ -100,8 +102,8 @@ def make_labels(
     """Label next candle body colour or next-close versus current-close direction."""
     if target not in TARGETS:
         raise ValueError(f"target must be one of: {', '.join(TARGETS)}")
-    if min_move_bps < 0:
-        raise ValueError("min_move_bps cannot be negative")
+    if not np.isfinite(min_move_bps) or min_move_bps < 0:
+        raise ValueError("min_move_bps must be non-negative and finite")
 
     open_price = pd.to_numeric(candles["open"], errors="coerce").astype("float64")
     close = pd.to_numeric(candles["close"], errors="coerce").astype("float64")
@@ -117,6 +119,5 @@ def make_labels(
     labels = pd.Series(np.nan, index=candles.index, name="target")
     labels.loc[future_return > threshold] = 1.0
     labels.loc[future_return < -threshold] = 0.0
-    if min_move_bps == 0:
-        labels.loc[future_return == 0] = 0.0
-    return labels
+    times = pd.to_datetime(candles["timestamp"], utc=True)
+    return labels.where(times.shift(-1) - times == FIVE_MINUTES)

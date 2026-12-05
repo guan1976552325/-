@@ -5,7 +5,8 @@ on:
     branches: ["feat/crypto-quantlab-v1"]
     paths:
       - ".github/workflows/paper-predict.yml"
-      - "src/crypto_quant/data.py"
+      - "src/crypto_quant/**"
+      - "pyproject.toml"
   workflow_dispatch:
 
 permissions:
@@ -45,7 +46,9 @@ jobs:
         with:
           name: binance-paper-prediction
           path: |
+            data/*_5m.csv
             results/paper_research.json
             results/paper_signals.csv
             models/*.joblib
+            models/*__paper.json
           retention-days: 7
