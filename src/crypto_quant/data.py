@@ -95,7 +95,8 @@ def fetch_binance_ohlcv(
     frame["timestamp"] = pd.to_datetime(frame["timestamp"], unit="ms", utc=True)
     frame = frame.drop_duplicates(subset="timestamp").sort_values("timestamp")
     # Exclude the still-forming candle to avoid training on an unfinished bar.
-    completed_before = exchange.milliseconds() - interval_ms
+    server_time_ms = int(exchange.public_get_time()["serverTime"])
+    completed_before = server_time_ms - interval_ms
     frame = frame[frame["timestamp"].astype("int64") // 1_000_000 <= completed_before]
     if frame.empty:
         raise RuntimeError("No completed candles were returned")
