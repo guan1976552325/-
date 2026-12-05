@@ -248,7 +248,7 @@ def _consensus_backtest(color_oof, forward_oof, fee_bps, slippage_bps, initial_c
         "win_rate": float(np.mean(trade_returns > 0)) if len(trade_returns) else 0.0,
         "total_net_return": float(equity[-1] / initial_capital - 1.0) if len(equity) else 0.0,
         "max_drawdown": float(drawdown.min()) if len(drawdown) else 0.0,
-        "profit_factor": gains / losses if losses > 0 else (float("inf") if gains > 0 else 0.0),
+        "profit_factor": gains / losses if losses > 0 else None,
         "buy_and_hold_return": float(np.prod(1.0 + merged["forward_return"].to_numpy()) - 1.0),
         "round_trip_cost_bps": float(round_trip_cost * 10_000.0),
         "initial_capital": float(initial_capital),
