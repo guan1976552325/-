@@ -69,9 +69,15 @@ def fetch_binance_ohlcv(
     rows = []
     while len(rows) < limit:
         batch_limit = min(1000, limit - len(rows))
-        batch = exchange.fetch_ohlcv(
-            symbol, timeframe=timeframe, since=cursor, limit=batch_limit
-        )
+        # Call the raw spot kline endpoint directly: unified fetch_ohlcv loads
+        # every Binance market family (including futures), which is blocked
+        # in some regions even when public spot klines are available.
+        batch = exchange.public_get_klines({
+            "symbol": symbol.replace("/", ""),
+            "interval": timeframe,
+            "startTime": cursor,
+            "limit": batch_limit,
+        })
         if not batch:
             break
         rows.extend(batch)
