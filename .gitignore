@@ -7,3 +7,7 @@ venv/
 data/*.csv
 models/*.joblib
 results/*.json
+
+models/*.joblib
+results/*.json
+data/*.csv
