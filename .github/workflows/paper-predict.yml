@@ -5,6 +5,7 @@ on:
     branches: ["feat/crypto-quantlab-v1"]
     paths:
       - ".github/workflows/paper-predict.yml"
+      - "src/crypto_quant/data.py"
   workflow_dispatch:
 
 permissions:
