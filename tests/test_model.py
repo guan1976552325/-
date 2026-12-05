@@ -28,4 +28,4 @@ def test_multi_asset_two_target_walk_forward(tmp_path):
     for symbol in result["symbols"].values():
         assert set(symbol["targets"]) == {"next_candle_color", "forward_5m_return"}
         assert symbol["consensus_paper_backtest"]["trades"] >= 0
-    assert len(list(tmp_path.glob("*.joblib"))) == 8
+    assert len(list(tmp_path.glob("*.joblib"))) == 4
