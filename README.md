@@ -1,16 +1,19 @@
 # CryptoQuantLab
 
-从零搭建的数字货币短周期量化研究项目。当前版本研究 **BTC/USDT 现货下一根 5 分钟 K 线的方向**，输出上涨/下跌概率估计及方向信号/观望，不预测精确价格，不连接实盘账户，也不会下单。
+Binance 现货数字货币 5 分钟方向研究与纸面交易项目。默认研究 BTC/USDT、ETH/USDT、SOL/USDT，不使用 API Key、不连接账户、不发送真实订单。
 
-## 当前研究基线
-- 数据：Binance 公共现货 OHLCV，5 分钟
-- 特征：历史收益、EMA 差、RSI、波动率、K 线形态、成交量变化、时间周期
-- 模型：逻辑回归、直方图梯度提升
-- 验证：按时间顺序留出测试集，分割处做一行 purge
-- 评估：多数类基线、准确率、平衡准确率、Brier score、ROC AUC
-- 信号：上涨概率 >= 0.55 为 UP；<= 0.45 为 DOWN；中间为 NO_CLEAR_EDGE
+## 两种预测目标
+- `next_candle_color`：下一根 5 分钟 K 线收盘价相对该 K 线开盘价涨跌。
+- `forward_5m_return`：下一根 5 分钟 K 线收盘价相对当前已完成 K 线收盘价涨跌。
 
-概率尚未校准，分类准确率不代表扣除交易成本后可以盈利。当前模型没有历史订单簿/逐笔成交特征。
+这两个目标定义不同，可能出现不同标签和预测结果。
+
+## 模型和验证
+- 特征：5m 历史收益、EMA、RSI、波动率、K 线结构、成交量，以及已完成的 15m/1h 趋势特征。
+- 模型：逻辑回归、直方图梯度提升，概率使用按时间顺序保留的校准段做 sigmoid 校准。
+- 验证：扩展窗口 walk-forward，测试集按时间先后排列，边界 purge 一行。
+- 指标：accuracy、balanced accuracy、Brier score、ROC AUC、多数类基准。
+- 纸面回测：两个目标、模型集成信号一致时才模拟交易，计入每侧手续费和滑点假设。
 
 ## 安装
 ```bash
@@ -20,16 +23,20 @@ python -m venv .venv
 pip install -e ".[dev]"
 ```
 
-## 下载历史数据
+## 下载数据并研究三种资产
 ```bash
-crypto-quant download --symbol BTC/USDT --timeframe 5m --limit 20000 --output data/BTCUSDT_5m.csv
+crypto-quant research --symbols BTC/USDT ETH/USDT SOL/USDT --download --limit 20000 --model both --folds 4
 ```
+默认数据目录为 `data/`，报告写入 `results/multi_5m_research.json`，模型写入 `models/`。
 
-## 训练、测试并预测下一根 5 分钟 K 线
+也可先手动下载单个资产数据，再使用本地 CSV；但当前研究命令默认使用三种资产路径。
+
+## 纸面预测
+完成训练并生成模型后：
 ```bash
-crypto-quant research --csv data/BTCUSDT_5m.csv --model both --output results/5m_research.json
+crypto-quant paper --symbols BTC/USDT ETH/USDT SOL/USDT
 ```
+仅在检测到新的已完成 5m K 线时写入预测日志 `results/paper_signals.csv`。加 `--once` 可只运行一轮。
 
-输出包括样本外测试指标、最新一根已完成 K 线对应的下一根 5 分钟方向概率估计，以及模型文件。
-
-历史回测不能保证未来表现。未完成样本外验证、成本模拟和风险审查前，不应用于真实资金交易。
+## 重要限制
+纸面模拟采用 OHLCV 收盘价成交和固定成本，无法完全模拟盘口冲击、排队、资金费率或真实滑点。概率校准也需要在独立时间段继续验证。分类准确率不等于可盈利性。请勿将研究结果视为收益保证或直接用于实盘。
