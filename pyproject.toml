@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "crypto-quant-lab"
-version = "0.1.0"
-description = "A reproducible cryptocurrency 5-minute direction research project."
+version = "0.2.0"
+description = "Multi-asset cryptocurrency five-minute direction research and paper trading."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
