@@ -1,5 +1,4 @@
-"""Calibrated models and walk-forward validation for short-horizon direction."""
-import json
+"""Prediction models and chronological validation for five-minute crypto direction."""
 from pathlib import Path
 from uuid import uuid4
 
@@ -8,11 +7,7 @@ import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import (
-    accuracy_score,
-    balanced_accuracy_score,
-    roc_auc_score,
-)
+from sklearn.metrics import accuracy_score, balanced_accuracy_score, roc_auc_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -28,7 +23,6 @@ class ProbabilityCalibratedModel:
     def __init__(self, base_model, calibrator):
         self.base_model = base_model
         self.calibrator = calibrator
-        self.classes_ = np.array([0, 1])
 
     @staticmethod
     def _logit(probabilities):
@@ -101,6 +95,14 @@ def _metrics(y_true, probabilities, training_priors):
     }
 
 
+def _monthly_metrics(oof):
+    result = {}
+    months = pd.to_datetime(oof["timestamp"], utc=True).dt.strftime("%Y-%m")
+    for month, rows in oof.groupby(months):
+        result[month] = _metrics(rows["target"], rows["probability"], rows["training_prior"])
+    return result
+
+
 def signal_from_probability(probability: float) -> str:
     if probability >= 0.55:
         return "UP"
@@ -109,26 +111,18 @@ def signal_from_probability(probability: float) -> str:
     return "NO_CLEAR_EDGE"
 
 
+def predicted_direction(probability: float) -> str:
+    return "UP" if probability >= 0.5 else "DOWN"
+
+
 def model_path(model_dir: str | Path, symbol: str, target: str, model_name: str) -> Path:
     symbol_key = symbol.replace("/", "").replace(":", "").replace("-", "")
     return Path(model_dir) / f"{symbol_key}__{target}__{model_name}.joblib"
 
 
-def _paper_manifest(model_dir, symbol):
-    return Path(model_dir) / f"{symbol.replace('/', '')}__paper.json"
-
-
-def load_paper_manifest(model_dir, symbol):
-    path = _paper_manifest(model_dir, symbol)
-    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-
-
 def _save_artifact(path, payload):
     with atomic_output_path(path) as temp:
-        if path.suffix == ".json":
-            temp.write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
-        else:
-            joblib.dump(payload, temp)
+        joblib.dump(payload, temp)
 
 
 def _latest_features(features, symbol):
@@ -146,7 +140,7 @@ def _evaluate_target(
     folds: int,
     min_move_bps: float,
     model_dir: str | Path | None,
-    validation_id: str | None = None,
+    validation_id: str,
 ):
     if folds < 2:
         raise ValueError("folds must be at least 2")
@@ -155,11 +149,7 @@ def _evaluate_target(
     labels = make_labels(candles, target=target, min_move_bps=min_move_bps)
     metadata = pd.DataFrame({
         "timestamp": pd.to_datetime(candles["timestamp"], utc=True),
-        "next_open": pd.to_numeric(candles["open"], errors="coerce").shift(-1),
-        "next_close": pd.to_numeric(candles["close"], errors="coerce").shift(-1),
     })
-    # The test clock is independent of future moves and missing features. Only
-    # fitting and scoring direction labels may omit neutral observations.
     first = features.dropna().index[0]
     dataset = features.join(labels).join(metadata).loc[first:].iloc[:-1]
     if len(dataset) < 500:
@@ -184,7 +174,7 @@ def _evaluate_target(
             test = dataset.iloc[start:end]
 
             fitted = _fit_calibrated_model(name, train)
-            part = test[["timestamp", "target", "next_open", "next_close"]].copy()
+            part = test[["timestamp", "target"]].copy()
             training_prior = float(train["target"].mean())
             part["training_prior"] = training_prior
             part["probability"] = np.nan
@@ -198,23 +188,27 @@ def _evaluate_target(
         oof = pd.concat(oof_parts).sort_values("timestamp").reset_index(drop=True)
         oof_by_model[name] = oof
 
-        final_model = _fit_calibrated_model(name, dataset.dropna(subset=[*FEATURE_COLUMNS, "target"]))
+        final_training = dataset.dropna(subset=[*FEATURE_COLUMNS, "target"])
+        final_model = _fit_calibrated_model(name, final_training)
         latest_probability = float(
             final_model.predict_proba(latest_features[FEATURE_COLUMNS])[:, 1][0]
         )
         if model_dir is not None:
-            path = model_path(model_dir, symbol, target, name)
-            _save_artifact(path, {
+            _save_artifact(model_path(model_dir, symbol, target, name), {
                 "model": final_model,
                 "feature_columns": FEATURE_COLUMNS,
                 "model_name": name,
                 "symbol": symbol,
                 "target": target,
                 "validation_id": validation_id,
+                "training_first_open": pd.Timestamp(candles["timestamp"].iloc[0]).isoformat(),
+                "trained_through": (pd.Timestamp(candles["timestamp"].iloc[-1]) + FIVE_MINUTES).isoformat(),
+                "min_move_bps": min_move_bps,
             })
 
         model_reports[name] = {
             "walk_forward_metrics": _metrics(oof["target"], oof["probability"], oof["training_prior"]),
+            "monthly_metrics": _monthly_metrics(oof),
             "folds": fold_reports,
             "latest_prediction": {
                 "candle_timestamp": pd.Timestamp(candles["timestamp"].iloc[-1]).isoformat(),
@@ -238,72 +232,13 @@ def _evaluate_target(
             "models": model_reports,
             "ensemble": {
                 "walk_forward_metrics": _metrics(ensemble["target"], ensemble["probability"], ensemble["training_prior"]),
+                "monthly_metrics": _monthly_metrics(ensemble),
                 "latest_up_probability": latest_probability,
                 "latest_down_probability": 1.0 - latest_probability,
                 "latest_signal": signal_from_probability(latest_probability),
             },
         },
-        "oof": ensemble,
     }
-
-
-def _consensus_backtest(color_oof, forward_oof, fee_bps, slippage_bps, initial_capital):
-    if not color_oof["timestamp"].equals(forward_oof["timestamp"]) or forward_oof.empty:
-        raise ValueError("Both targets must cover the same non-empty test clock")
-    if not (0 <= fee_bps < 10000 and 0 <= slippage_bps < 10000 and 0 < initial_capital < np.inf):
-        raise ValueError("Invalid fee, slippage or initial capital")
-    active = ((color_oof["probability"] >= .55) & (forward_oof["probability"] >= .55)).to_numpy()
-    prior = np.r_[False, active[:-1]]
-    entries = np.flatnonzero(active & ~prior)
-    exits = np.flatnonzero(~active & prior)
-    opens = forward_oof["next_open"].to_numpy()
-    closes = forward_oof["next_close"].to_numpy()
-    buy = (1 + slippage_bps / 10000) * (1 + fee_bps / 10000)
-    sell = (1 - slippage_bps / 10000) * (1 - fee_bps / 10000)
-
-    # A position carried from the previous bar also earns the gap to this open.
-    gap = opens / np.r_[opens[0], closes[:-1]]
-    gross = np.where(prior, gap, 1.0) * np.where(active, closes / opens, 1.0)
-    net = gross.copy()
-    net[entries] /= buy
-    net[exits] *= sell
-    if active[-1]:
-        net[-1] *= sell
-        exits = np.r_[exits, len(active)]  # liquidate at the final test close
-    equity = initial_capital * np.cumprod(np.r_[1.0, net])
-    drawdown = equity / np.maximum.accumulate(equity) - 1.0
-    exit_prices = np.r_[opens, closes[-1]][exits]
-    trade_returns = exit_prices * sell / (opens[entries] * buy) - 1
-    pnl = equity[entries] * trade_returns
-    gains = float(pnl[pnl > 0].sum())
-    losses = float(-pnl[pnl < 0].sum())
-    return {
-        "trades": len(entries),
-        "evaluated_bars": len(active),
-        "bars_long": int(active.sum()),
-        "gross_return": float(np.prod(gross) - 1),
-        "win_rate": float(np.mean(trade_returns > 0)) if len(trade_returns) else 0.0,
-        "total_net_return": float(equity[-1] / initial_capital - 1.0),
-        "max_drawdown": float(drawdown.min()),
-        "profit_factor": gains / losses if losses > 0 else None,
-        "buy_and_hold_return": float(closes[-1] * sell / (opens[0] * buy) - 1),
-        "round_trip_cost_bps": 2.0 * (fee_bps + slippage_bps),
-        "initial_capital": float(initial_capital),
-        "note": "Ungated spot long/cash simulation at next opens, liquidated at final close. Drawdown uses bar closes.",
-    }
-
-
-def _paper_gate(targets, backtest):
-    reasons = []
-    for target, report in targets.items():
-        m = report["ensemble"]["walk_forward_metrics"]
-        if not m["test_samples"] or m["accuracy"] <= m["majority_class_baseline_accuracy"]:
-            reasons.append(f"{target}:accuracy")
-        if not m["test_samples"] or m["brier_score"] >= m["baseline_brier_score"]:
-            reasons.append(f"{target}:brier")
-    if not backtest["trades"] or backtest["total_net_return"] <= 0:
-        reasons.append("spot_net_return")
-    return {"eligible": not reasons, "failed_checks": reasons}
 
 
 def run_direction_research(
@@ -315,14 +250,16 @@ def run_direction_research(
     model_dir: str | Path | None = None,
     symbol: str = "BTC/USDT",
 ) -> dict:
-    """Run walk-forward research for one symbol and one target."""
+    """Run walk-forward validation for one symbol and one direction target."""
     if model_name not in ("both", *MODEL_NAMES):
         raise ValueError("model_name must be both, logistic, or boosting")
     if target not in TARGETS:
         raise ValueError(f"target must be one of: {', '.join(TARGETS)}")
     names = list(MODEL_NAMES) if model_name == "both" else [model_name]
-    result = _evaluate_target(closed_5m_history(candles), target, symbol, names, folds, min_move_bps, model_dir)
-    return {"symbol": symbol, "target": target, **result["report"]}
+    history = closed_5m_history(candles)
+    validation_id = uuid4().hex
+    result = _evaluate_target(history, target, symbol, names, folds, min_move_bps, model_dir, validation_id)
+    return {"symbol": symbol, "target": target, "history_bars": len(history), **result["report"]}
 
 
 def run_multi_symbol_research(
@@ -330,62 +267,45 @@ def run_multi_symbol_research(
     model_name: str = "both",
     folds: int = 4,
     min_move_bps: float = 0.0,
-    fee_bps: float = 10.0,
-    slippage_bps: float = 5.0,
-    initial_capital: float = 10_000.0,
     model_dir: str | Path = "models",
 ) -> dict:
-    """Research both labels and ensemble models separately for every symbol."""
+    """Train and validate prediction models for multiple symbols and both targets."""
     if model_name not in ("both", *MODEL_NAMES):
         raise ValueError("model_name must be both, logistic, or boosting")
-    if len(candles_by_symbol) < 1:
+    if not candles_by_symbol:
         raise ValueError("At least one symbol is required")
     names = list(MODEL_NAMES) if model_name == "both" else [model_name]
     symbol_results = {}
 
-    cutoff = pd.Timestamp.now(tz="UTC")
-    for symbol, candles in candles_by_symbol.items():
-        candles = closed_5m_history(candles, cutoff)
+    for symbol, source in candles_by_symbol.items():
+        candles = closed_5m_history(source)
         validation_id = uuid4().hex
         target_results = {}
-        target_oof = {}
         for target in TARGETS:
             evaluated = _evaluate_target(
                 candles, target, symbol, names, folds, min_move_bps, model_dir, validation_id
             )
             target_results[target] = evaluated["report"]
-            target_oof[target] = evaluated["oof"]
-        paper = _consensus_backtest(
-            target_oof["next_candle_color"],
-            target_oof["forward_5m_return"],
-            fee_bps,
-            slippage_bps,
-            initial_capital / len(candles_by_symbol),
-        )
-        gate = _paper_gate(target_results, paper)
-        first_open = candles["timestamp"].iloc[0].isoformat()
-        trained_through = (candles["timestamp"].iloc[-1] + FIVE_MINUTES).isoformat()
-        if model_dir is not None:
-            _save_artifact(_paper_manifest(model_dir, symbol), {
-                "validation_id": validation_id, "models": names,
-                "first_open": first_open, "trained_through": trained_through,
-                "min_move_bps": min_move_bps, **gate,
-            })
-        color = target_oof["next_candle_color"]["target"]
-        forward = target_oof["forward_5m_return"]["target"]
+
+        color = make_labels(candles, "next_candle_color", min_move_bps)
+        forward = make_labels(candles, "forward_5m_return", min_move_bps)
         comparable = color.notna() & forward.notna()
+        history_days = len(candles) / 288
         symbol_results[symbol] = {
             "history": {
-                "bars": len(candles), "first_open": first_open,
-                "last_open": candles["timestamp"].iloc[-1].isoformat(), "last_close": trained_through,
+                "bars": len(candles),
+                "days": round(history_days, 2),
+                "first_open": candles["timestamp"].iloc[0].isoformat(),
+                "last_open": candles["timestamp"].iloc[-1].isoformat(),
+                "last_close": (candles["timestamp"].iloc[-1] + FIVE_MINUTES).isoformat(),
+                "meets_90_day_recommendation": len(candles) >= 90 * 288,
             },
             "targets": target_results,
-            "consensus_paper_backtest": paper,
             "target_agreement": {
                 "comparable_bars": int(comparable.sum()),
                 "fraction": float(color[comparable].eq(forward[comparable]).mean()) if comparable.any() else None,
             },
-            "paper_validation": gate,
+            "validation_id": validation_id,
         }
 
     return {
@@ -397,16 +317,23 @@ def run_multi_symbol_research(
             "targets": list(TARGETS),
             "walk_forward_folds": folds,
             "min_move_bps": min_move_bps,
-            "fee_bps_per_side": fee_bps,
-            "slippage_bps_per_side": slippage_bps,
-            "initial_capital_total": initial_capital,
+            "recommended_history_days": 90,
         },
-        "warning": (
-            "Research and paper-trading simulation only. Calibrated probabilities are not guarantees. "
-            "The historical simulation assumes next-open fills and fixed costs. Delayed paper forecasts cannot claim those fills. "
-            "No live orders are placed."
-        ),
+        "warning": "Predictions are research estimates, not guarantees. Historical validation does not prove future performance.",
     }
+
+
+def required_history_start(model_dir: str | Path, symbol: str) -> pd.Timestamp:
+    starts = []
+    for target in TARGETS:
+        for name in MODEL_NAMES:
+            path = model_path(model_dir, symbol, target, name)
+            if path.exists():
+                artifact = joblib.load(path)
+                starts.append(pd.Timestamp(artifact["training_first_open"]))
+    if not starts:
+        raise ValueError(f"{symbol}: train prediction models before running predict")
+    return min(starts)
 
 
 def predict_latest_from_artifacts(
@@ -415,56 +342,65 @@ def predict_latest_from_artifacts(
     model_dir: str | Path,
     model_names: list[str] | None = None,
 ) -> dict:
-    """Predict both targets using already-trained models; no refit occurs."""
-    manifest = load_paper_manifest(model_dir, symbol)
-    names = model_names or manifest.get("models") or [
-        n for n in MODEL_NAMES if all(model_path(model_dir, symbol, t, n).exists() for t in TARGETS)
-    ]
-    if not names:
-        raise ValueError(f"{symbol}: train models before running paper predictions")
-    if len(set(names)) != len(names) or not set(names).issubset(MODEL_NAMES):
-        raise ValueError("Expected distinct supported model names")
+    """Predict both five-minute targets using trained models; no refit occurs."""
     candles = closed_5m_history(candles)
+    available = [
+        name for name in MODEL_NAMES
+        if all(model_path(model_dir, symbol, target, name).exists() for target in TARGETS)
+    ]
+    names = model_names or available
+    if not names or len(set(names)) != len(names) or not set(names).issubset(available):
+        raise ValueError(f"{symbol}: matching trained models for both targets are required")
+
+    artifacts = {
+        (target, name): joblib.load(model_path(model_dir, symbol, target, name))
+        for target in TARGETS for name in names
+    }
+    validation_ids = {item["validation_id"] for item in artifacts.values()}
+    first_opens = {pd.Timestamp(item["training_first_open"]) for item in artifacts.values()}
+    trained_through = {pd.Timestamp(item["trained_through"]) for item in artifacts.values()}
+    if len(validation_ids) != 1 or len(first_opens) != 1 or len(trained_through) != 1:
+        raise ValueError(f"{symbol}: model artifacts do not belong to the same training run")
+
+    first_open = next(iter(first_opens))
+    if candles["timestamp"].iloc[0] > first_open:
+        raise ValueError(f"{symbol}: prediction requires history from {first_open}")
+    candles = candles.loc[candles["timestamp"] >= first_open].reset_index(drop=True)
+    if candles.empty or candles["timestamp"].iloc[0] != first_open:
+        raise ValueError(f"{symbol}: required training history is incomplete")
     candle_open = candles["timestamp"].iloc[-1]
     feature_close = candle_open + FIVE_MINUTES
-    if manifest and feature_close < pd.Timestamp(manifest["trained_through"]):
+    if feature_close < next(iter(trained_through)):
         raise ValueError(f"{symbol}: model was trained after this prediction cutoff")
-    if manifest:
-        first_open = pd.Timestamp(manifest["first_open"])
-        if candles["timestamp"].iloc[0] > first_open:
-            raise ValueError(f"{symbol}: recursive features need history from {first_open}")
-        candles = candles.loc[candles["timestamp"] >= first_open]
+
     latest = _latest_features(make_features(candles), symbol)
-    validated = bool(manifest) and set(names) == set(manifest["models"])
     predictions = {}
+    thresholds = {float(item["min_move_bps"]) for item in artifacts.values()}
+    if len(thresholds) != 1:
+        raise ValueError(f"{symbol}: model targets use different neutral thresholds")
     for target in TARGETS:
-        probabilities = []
+        model_probabilities = {}
         for name in names:
-            artifact = joblib.load(model_path(model_dir, symbol, target, name))
-            if manifest and artifact.get("validation_id") != manifest["validation_id"]:
-                raise ValueError(f"{symbol}: model files do not match validation; rerun research")
+            artifact = artifacts[(target, name)]
             probability = float(
                 artifact["model"].predict_proba(latest[artifact["feature_columns"]])[:, 1][0]
             )
-            probabilities.append(probability)
-        average = float(np.mean(probabilities))
+            model_probabilities[name] = probability
+        average = float(np.mean(list(model_probabilities.values())))
         predictions[target] = {
             "up_probability": average,
             "down_probability": 1.0 - average,
+            "predicted_direction": predicted_direction(average),
             "signal": signal_from_probability(average),
+            "model_probabilities": model_probabilities,
         }
-    color = predictions["next_candle_color"]["signal"]
-    forward = predictions["forward_5m_return"]["signal"]
-    consensus = color if color == forward and color in ("UP", "DOWN") else "NO_TRADE"
-    predictions["consensus"] = consensus
-    eligible = validated and manifest["eligible"]
-    predictions["validation_status"] = "UNVERIFIED"
-    if validated:
-        predictions["validation_status"] = "PASS" if eligible else "FAIL"
-    predictions["validation_id"] = manifest.get("validation_id")
-    predictions["min_move_bps"] = manifest.get("min_move_bps")
-    predictions["paper_action"] = "LONG" if eligible and consensus == "UP" else "NO_TRADE"
+
+    directions = [predictions[target]["predicted_direction"] for target in TARGETS]
+    predictions["combined_signal"] = directions[0] if directions[0] == directions[1] else "MIXED"
+    predictions["symbol"] = symbol
     predictions["candle_timestamp"] = candle_open.isoformat()
     predictions["target_open_time"] = feature_close.isoformat()
     predictions["target_close_time"] = (feature_close + FIVE_MINUTES).isoformat()
+    predictions["min_move_bps"] = next(iter(thresholds))
+    predictions["validation_id"] = next(iter(validation_ids))
     return predictions
