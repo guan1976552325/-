@@ -11,7 +11,6 @@ from filelock import FileLock
 from .data import FIVE_MINUTES, atomic_output_path, closed_5m_history, fetch_binance_ohlcv, load_ohlcv_csv
 from .model import (
     TARGETS,
-    model_path,
     predict_latest_from_artifacts,
     required_history_start,
     run_multi_symbol_research,
@@ -97,24 +96,34 @@ def _append_prediction(output, row):
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(str(output) + ".lock"):
+        old_rows = []
         if output.exists() and output.stat().st_size:
             with output.open(newline="", encoding="utf-8") as source:
                 reader = csv.DictReader(source)
-                fields = reader.fieldnames or []
-                if not {"symbol", "candle_timestamp"}.issubset(fields):
+                old_fields = reader.fieldnames or []
+                if not {"symbol", "candle_timestamp"}.issubset(old_fields):
                     raise ValueError("Prediction log is missing symbol or candle_timestamp")
-                if any(
-                    item["symbol"] == row["symbol"] and item["candle_timestamp"] == row["candle_timestamp"]
-                    for item in reader
-                ):
-                    return False
+                old_rows = list(reader)
+            if any(
+                item["symbol"] == row["symbol"] and item["candle_timestamp"] == row["candle_timestamp"]
+                for item in old_rows
+            ):
+                return False
+            fields = list(dict.fromkeys([*old_fields, *row]))
+            if fields != old_fields:
+                with atomic_output_path(output) as temp:
+                    with temp.open("w", newline="", encoding="utf-8") as destination:
+                        writer = csv.DictWriter(destination, fieldnames=fields)
+                        writer.writeheader()
+                        writer.writerows(old_rows)
         else:
             fields = list(row)
+
         with output.open("a", newline="", encoding="utf-8") as destination:
             writer = csv.DictWriter(destination, fieldnames=fields)
             if output.stat().st_size == 0:
                 writer.writeheader()
-            writer.writerow(row)
+            writer.writerow({field: row.get(field, "") for field in fields})
     return True
 
 
@@ -122,56 +131,56 @@ def _score_predictions(output, symbol, candles):
     output = Path(output)
     if not output.exists() or output.stat().st_size == 0:
         return 0
-    data = pd.read_csv(output, dtype=str).fillna("")
-    if data.empty:
-        return 0
-    by_time = candles.set_index("timestamp")
-    changed = False
-    scored = 0
-    now = pd.Timestamp.now(tz="UTC").isoformat()
 
-    for index, row in data.iterrows():
-        if row["symbol"] != symbol or row.get("next_candle_color_actual") or row.get("forward_5m_return_actual"):
-            continue
-        source_time = pd.Timestamp(row["candle_timestamp"])
-        target_time = pd.Timestamp(row["target_open_time"])
-        if source_time not in by_time.index or target_time not in by_time.index:
-            continue
-        source = by_time.loc[source_time]
-        target = by_time.loc[target_time]
-        threshold = float(row.get("min_move_bps") or 0.0) / 10000.0
-        color_return = float(target["close"]) / float(target["open"]) - 1.0
-        forward_return = float(target["close"]) / float(source["close"]) - 1.0
+    with FileLock(str(output) + ".lock"):
+        data = pd.read_csv(output, dtype=str).fillna("")
+        if data.empty:
+            return 0
+        by_time = candles.set_index("timestamp")
+        changed = False
+        scored = 0
+        now = pd.Timestamp.now(tz="UTC").isoformat()
 
-        def outcome(value):
-            if value > threshold:
-                return "UP"
-            if value < -threshold:
-                return "DOWN"
-            return "FLAT"
+        for index, row in data.iterrows():
+            if row["symbol"] != symbol or row.get("next_candle_color_actual") or row.get("forward_5m_return_actual"):
+                continue
+            source_time = pd.Timestamp(row["candle_timestamp"])
+            target_time = pd.Timestamp(row["target_open_time"])
+            if source_time not in by_time.index or target_time not in by_time.index:
+                continue
+            source = by_time.loc[source_time]
+            target = by_time.loc[target_time]
+            threshold = float(row.get("min_move_bps") or 0.0) / 10000.0
+            color_return = float(target["close"]) / float(target["open"]) - 1.0
+            forward_return = float(target["close"]) / float(source["close"]) - 1.0
 
-        color_actual = outcome(color_return)
-        forward_actual = outcome(forward_return)
-        data.at[index, "next_candle_color_actual"] = color_actual
-        data.at[index, "next_candle_color_correct"] = (
-            str(row["next_candle_color_predicted"] == color_actual).lower()
-            if color_actual != "FLAT" else ""
-        )
-        data.at[index, "forward_5m_return_actual"] = forward_actual
-        data.at[index, "forward_5m_return_correct"] = (
-            str(row["forward_5m_return_predicted"] == forward_actual).lower()
-            if forward_actual != "FLAT" else ""
-        )
-        data.at[index, "scored_at"] = now
-        changed = True
-        scored += 1
+            def outcome(value):
+                if value > threshold:
+                    return "UP"
+                if value < -threshold:
+                    return "DOWN"
+                return "FLAT"
 
-    if changed:
-        with FileLock(str(output) + ".lock"):
+            color_actual = outcome(color_return)
+            forward_actual = outcome(forward_return)
+            data.at[index, "next_candle_color_actual"] = color_actual
+            data.at[index, "next_candle_color_correct"] = (
+                str(row["next_candle_color_predicted"] == color_actual).lower()
+                if color_actual != "FLAT" else ""
+            )
+            data.at[index, "forward_5m_return_actual"] = forward_actual
+            data.at[index, "forward_5m_return_correct"] = (
+                str(row["forward_5m_return_predicted"] == forward_actual).lower()
+                if forward_actual != "FLAT" else ""
+            )
+            data.at[index, "scored_at"] = now
+            changed = True
+            scored += 1
+
+        if changed:
             with atomic_output_path(output) as temp:
                 data.to_csv(temp, index=False)
-    return scored
-
+        return scored
 
 def _accuracy_summary(output):
     path = Path(output)
