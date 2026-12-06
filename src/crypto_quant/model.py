@@ -175,7 +175,7 @@ def _metrics(y_true, probabilities, baseline_probabilities, timestamps=None):
     valid = np.isfinite(y) & np.isfinite(p) & np.isfinite(baseline)
     total = len(y)
     if timestamps is not None:
-        times = pd.to_datetime(timestamps, utc=True)
+        times = pd.DatetimeIndex(pd.to_datetime(timestamps, utc=True))
         times = times[valid]
     y, p, baseline = y[valid].astype(int), p[valid], baseline[valid]
     if timestamps is not None:
