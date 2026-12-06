@@ -88,8 +88,8 @@ def _prediction_row(symbol, target, model, candle_time, target_time, market_regi
         "probability_up": 0.7,
         "predicted_direction": "UP",
         "signal": "UP",
-        "baseline_probability_up": 0.5,
-        "baseline_direction": "UP",
+        "baseline_probability_up": 0.4,
+        "baseline_direction": "DOWN",
         "training_up_rate": 0.5,
         "trend_regime": "UP",
         "volatility_regime": "LOW",
@@ -171,20 +171,21 @@ def test_forward_report_has_symbol_target_model_month_and_regime_groups(tmp_path
     )
     assert overall["test_samples"] == 40
     assert overall["accuracy_delta"] == pytest.approx(0.5)
-    assert overall["brier_improvement"] == pytest.approx(0.16)
+    assert overall["brier_improvement"] == pytest.approx(0.27)
 
 
 def test_metrics_include_paired_confidence_intervals_and_calibration():
     y = np.array([1, 0] * 40)
     p = np.array([0.8, 0.2] * 40)
-    baseline = np.full(80, 0.5)
+    baseline = np.full(80, 0.2)
     metrics = _metrics(y, p, baseline)
     assert metrics["accuracy"] == 1.0
     assert metrics["accuracy_delta"] == 0.5
     assert metrics["accuracy_delta_ci_95"][0] > 0
     assert metrics["brier_improvement"] > 0
     assert metrics["brier_improvement_ci_95"][0] > 0
-    assert metrics["expected_calibration_error"] < metrics["baseline_expected_calibration_error"]
+    assert metrics["calibration_error_improvement"] > 0
+    assert metrics["calibration_error_improvement_ci_95"][0] > 0
 
 
 def test_cli_exposes_research_predict_and_report_only():
