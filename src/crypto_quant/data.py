@@ -111,7 +111,11 @@ def fetch_binance_ohlcv(
             "endTime": boundary_ms - 1,
             "limit": batch_limit,
         })
-        batch = [row[:6] for row in response if cursor <= row[0] and row[0] + interval_ms <= boundary_ms]
+        batch = [
+            [int(row[0]), *row[1:6]]
+            for row in response
+            if cursor <= int(row[0]) and int(row[0]) + interval_ms <= boundary_ms
+        ]
         if not batch:
             break
         rows.extend(batch)
