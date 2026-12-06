@@ -144,6 +144,12 @@ def _metric_rows(frame, group_columns, grouping):
     return records
 
 
+def _observed_sample_days(frame):
+    if frame.empty:
+        return 0
+    return int(pd.to_datetime(frame["target_close_time"], utc=True).dt.floor("D").nunique())
+
+
 def build_forward_report(path, output=None):
     """Build version-isolated monthly, regime and forward-acceptance reports."""
     initialize_ledger(path)
@@ -208,12 +214,9 @@ def build_forward_report(path, output=None):
             subset["baseline_probability_up"] if not subset.empty else [],
             subset["candle_timestamp"] if not subset.empty else None,
         )
-        if subset.empty:
-            days = 0.0
-        else:
-            first = pd.Timestamp(subset["target_close_time"].min())
-            last = pd.Timestamp(subset["target_close_time"].max())
-            days = max(0.0, (last - first).total_seconds() / 86400.0) + (5 / 1440)
+        # Count UTC dates with actual scored forecasts, not the elapsed span
+        # between two isolated observations.
+        days = _observed_sample_days(subset)
         regime_counts = (
             subset.groupby("market_regime").size().to_dict() if not subset.empty else {}
         )
