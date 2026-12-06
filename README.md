@@ -38,7 +38,7 @@ walk-forward 每一折只用该折训练区间拟合波动阈值，再应用到�
 
     crypto-quant predict --symbols BTC/USDT ETH/USDT SOL/USDT
 
-预测进程启动时加载并冻结所选模型版本，之后不会自动重训或切换版本。每个新完成的 K 线周期会保存逻辑回归、梯度提升和集成模型的两个目标概率。默认使用 SQLite WAL 数据库：
+预测进程启动时加载并冻结所选模型版本，之后不会自动重训或切换版本。手动长期运行时建议显式指定 `--model-version <版本号>`；Windows 任务安装脚本会自动固定安装时的版本。每个新完成的 K 线周期会保存逻辑回归、梯度提升和集成模型的两个目标概率。默认使用 SQLite WAL 数据库：
 
     results/predictions.sqlite
 
@@ -48,7 +48,7 @@ Windows 安装好项目并完成一次研究训练后，可在项目根目录执
 
     powershell -ExecutionPolicy Bypass -File .\deploy\windows\install_prediction_tasks.ps1
 
-任务计划程序会在进程异常退出后尝试重启预测进程。预测进程只在当前 Windows 用户登录期间运行；电脑休眠或关机时不会产生预测。SQLite 数据库保存在本机 results 目录，建议定期备份整个 results 目录。
+安装脚本会读取 BTC、ETH、SOL 三个 latest manifest，确认它们属于同一 model_version，并将该版本显式写入任务启动参数；进程异常重启后仍会加载同一个冻结版本，不会因 latest 指针更新而切换模型。需要切换版本时，先停止旧任务，再重新安装任务。任务计划程序会在进程异常退出后尝试重启预测进程。预测进程只在当前 Windows 用户登录期间运行；电脑休眠或关机时不会产生预测。SQLite 数据库保存在本机 results 目录，建议定期备份整个 results 目录。
 
 预测进程应在长期运行的电脑或服务器上持续运行。GitHub Actions 的一次性 runner 不作为长期预测台账，也不用于声称持续前向验证。
 
@@ -60,7 +60,7 @@ Windows 安装好项目并完成一次研究训练后，可在项目根目录执
 
 ## 结论门槛
 
-- 少于 30 天或每币种少于 1,000 个有效方向样本：INSUFFICIENT_DATA。
+- 少于 30 个有实际评分记录的 UTC 日期，或每币种少于 1,000 个有效方向样本：INSUFFICIENT_DATA。只计算首尾日期跨度、不计算中间没有预测的日期。
 - 达到初步样本量且准确率增量的 95% 区间下界大于零、Brier 改善区间下界不小于零：最多标记为 PROVISIONAL_POSITIVE_INCREMENT。
 - 稳定结论优先要求至少 90 天，并且九种市场状态各至少 200 个有效样本；还必须通过准确率增量、Brier 改善和 ECE 改善的置信区间检查。主目标是唯一验收依据，辅助目标不与主目标合并。
 - 任何样本不足、置信区间跨零或校准退化，都不能宣布模型具有稳定优势。
