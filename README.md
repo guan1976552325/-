@@ -50,13 +50,13 @@ walk-forward 每一折只用该折训练区间拟合波动阈值，再应用到�
 
     crypto-quant report --db results/predictions.sqlite --output results/forward_report.json
 
-报告按 symbol × target × model × month × regime 分层，包含样本数、准确率、平衡准确率、基准准确率、准确率增量、Brier、基准 Brier、Brier 改善、ECE 和 95% 置信区间。置信区间采用 12 根 K 线区块的 circular moving-block bootstrap，400 次重采样。
+历史 walk-forward 的逐根预测和市场状态保存在 results/walk_forward_predictions.csv；每行包含模型版本、训练数据哈希、代码版本、实际标签、基准概率和市场状态。报告按 symbol × target × model × month × regime 分层，包含样本数、准确率、平衡准确率、基准准确率、准确率增量、Brier、基准 Brier、Brier 改善、ECE 和 95% 置信区间。准确率增量、Brier 改善和 ECE 改善的区间采用 12 根 K 线区块的 circular moving-block bootstrap，400 次重采样。
 
 ## 结论门槛
 
 - 少于 30 天或每币种少于 1,000 个有效方向样本：INSUFFICIENT_DATA。
 - 达到初步样本量且准确率增量的 95% 区间下界大于零、Brier 改善区间下界不小于零：最多标记为 PROVISIONAL_POSITIVE_INCREMENT。
-- 稳定结论优先要求至少 90 天，并且九种市场状态各至少 200 个有效样本；还必须通过准确率增量和 Brier 改善的置信区间检查。
+- 稳定结论优先要求至少 90 天，并且九种市场状态各至少 200 个有效样本；还必须通过准确率增量、Brier 改善和 ECE 改善的置信区间检查。
 - 任何样本不足、置信区间跨零或校准退化，都不能宣布模型具有稳定优势。
 
 模型概率不是保证。历史 walk-forward 结果不等于真实前向结果；工程测试通过也不等于预测优势成立。
