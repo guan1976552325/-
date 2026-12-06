@@ -138,6 +138,7 @@ def _metric_rows(frame, group_columns, grouping):
             rows["actual_label"],
             rows["probability_up"],
             rows["baseline_probability_up"],
+            rows["candle_timestamp"],
         )
         records.append({"grouping": grouping, **key_values, **metrics})
     return records
@@ -205,6 +206,7 @@ def build_forward_report(path, output=None):
             subset["actual_label"] if not subset.empty else [],
             subset["probability_up"] if not subset.empty else [],
             subset["baseline_probability_up"] if not subset.empty else [],
+            subset["candle_timestamp"] if not subset.empty else None,
         )
         if subset.empty:
             days = 0.0
@@ -297,7 +299,7 @@ def build_forward_report(path, output=None):
         "auxiliary_targets": [target for target in TARGETS if target != PRIMARY_TARGET],
         "model_lineage": [dict(row) for row in lineage_rows],
         "prediction_hash_coverage": [dict(row) for row in hash_counts],
-        "confidence_interval_method": "95% circular moving-block bootstrap; 12-bar blocks; 400 resamples",
+        "confidence_interval_method": "95% circular moving-block bootstrap; up to 12 contiguous five-minute bars; 400 resamples",
         "acceptance_minimums": {
             "initial_days": 30,
             "initial_samples_per_symbol": 1000,
