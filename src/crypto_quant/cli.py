@@ -61,7 +61,7 @@ def build_parser():
     predict.add_argument("--symbols", nargs="+", default=DEFAULT_SYMBOLS)
     predict.add_argument("--model-dir", default="models")
     predict.add_argument("--data-dir", default="data")
-    predict.add_argument("--history-limit", type=int, default=30000)
+    predict.add_argument("--history-limit", type=int, default=50000)
     predict.add_argument("--poll-seconds", type=int, default=5)
     predict.add_argument("--log", default="results/predictions.csv")
     predict.add_argument("--once", action="store_true")
