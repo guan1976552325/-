@@ -1,4 +1,7 @@
 """Prediction models and chronological validation for five-minute crypto direction."""
+import hashlib
+import json
+import os
 from pathlib import Path
 from uuid import uuid4
 
@@ -12,9 +15,20 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 from .data import FIVE_MINUTES, atomic_output_path, closed_5m_history
-from .features import FEATURE_COLUMNS, TARGETS, make_features, make_labels
+from .features import (
+    FEATURE_COLUMNS,
+    REGIME_COLUMNS,
+    TARGETS,
+    fit_regime_thresholds,
+    make_features,
+    make_labels,
+    make_market_regimes,
+)
 
 MODEL_NAMES = ("logistic", "boosting")
+PRIMARY_TARGET = "next_candle_color"
+BOOTSTRAP_BLOCK_BARS = 12
+BOOTSTRAP_RESAMPLES = 400
 
 
 class ProbabilityCalibratedModel:
@@ -73,34 +87,129 @@ def _fit_calibrated_model(name: str, train: pd.DataFrame):
     return ProbabilityCalibratedModel(base, calibrator)
 
 
-def _metrics(y_true, probabilities, training_priors):
+def _wilson_interval(successes, total, z=1.959963984540054):
+    if total == 0:
+        return None
+    rate = successes / total
+    denominator = 1 + z * z / total
+    centre = (rate + z * z / (2 * total)) / denominator
+    margin = z * np.sqrt(rate * (1 - rate) / total + z * z / (4 * total * total)) / denominator
+    return [float(max(0.0, centre - margin)), float(min(1.0, centre + margin))]
+
+
+def _expected_calibration_error(y, probabilities, bins=10):
+    if not len(y):
+        return None
+    bucket = np.minimum((probabilities * bins).astype(int), bins - 1)
+    error = 0.0
+    for index in range(bins):
+        selected = bucket == index
+        if selected.any():
+            error += float(selected.mean()) * abs(
+                float(probabilities[selected].mean()) - float(y[selected].mean())
+            )
+    return float(error)
+
+
+def _block_bootstrap_intervals(y, probabilities, baseline_probabilities):
+    count = len(y)
+    if count < 30:
+        return None, None
+    rng = np.random.default_rng(42)
+    block_size = min(BOOTSTRAP_BLOCK_BARS, count)
+    blocks = int(np.ceil(count / block_size))
+    model_correct = (probabilities >= 0.5) == y
+    baseline_correct = (baseline_probabilities >= 0.5) == y
+    model_brier = (probabilities - y) ** 2
+    baseline_brier = (baseline_probabilities - y) ** 2
+    accuracy_deltas = np.empty(BOOTSTRAP_RESAMPLES)
+    brier_improvements = np.empty(BOOTSTRAP_RESAMPLES)
+
+    for sample in range(BOOTSTRAP_RESAMPLES):
+        starts = rng.integers(0, count, size=blocks)
+        indices = np.concatenate([
+            (start + np.arange(block_size)) % count for start in starts
+        ])[:count]
+        accuracy_deltas[sample] = (
+            model_correct[indices].mean() - baseline_correct[indices].mean()
+        )
+        brier_improvements[sample] = (
+            baseline_brier[indices].mean() - model_brier[indices].mean()
+        )
+
+    return (
+        [float(value) for value in np.quantile(accuracy_deltas, [0.025, 0.975])],
+        [float(value) for value in np.quantile(brier_improvements, [0.025, 0.975])],
+    )
+
+
+def _metrics(y_true, probabilities, baseline_probabilities):
     y = np.asarray(y_true, dtype=float)
     p = np.asarray(probabilities, dtype=float)
-    prior = np.asarray(training_priors, dtype=float)
-    scored = np.isfinite(y) & np.isfinite(p) & np.isfinite(prior)
+    baseline = np.asarray(baseline_probabilities, dtype=float)
+    valid = np.isfinite(y) & np.isfinite(p) & np.isfinite(baseline)
     total = len(y)
-    y, p, prior = y[scored].astype(int), p[scored], prior[scored]
-    predictions = (p >= 0.5).astype(int)
+    y, p, baseline = y[valid].astype(int), p[valid], baseline[valid]
+    predictions = p >= 0.5
+    baseline_predictions = baseline >= 0.5
     both_classes = len(np.unique(y)) == 2
+    accuracy = float(accuracy_score(y, predictions)) if len(y) else None
+    baseline_accuracy = float(accuracy_score(y, baseline_predictions)) if len(y) else None
+    brier = float(np.mean((p - y) ** 2)) if len(y) else None
+    baseline_brier = float(np.mean((baseline - y) ** 2)) if len(y) else None
+    accuracy_delta_ci, brier_improvement_ci = _block_bootstrap_intervals(y, p, baseline)
+    accuracy_successes = int(np.sum(predictions == y))
     return {
-        "accuracy": float(accuracy_score(y, predictions)) if len(y) else None,
-        "balanced_accuracy": float(balanced_accuracy_score(y, predictions)) if both_classes else None,
-        "brier_score": float(np.mean((p - y) ** 2)) if len(y) else None,
-        "majority_class_baseline_accuracy": float(np.mean((prior >= .5) == y)) if len(y) else None,
-        "baseline_brier_score": float(np.mean((prior - y) ** 2)) if len(y) else None,
         "test_bars": total,
         "test_samples": int(len(y)),
-        "test_up_rate": float(np.mean(y)) if len(y) else None,
+        "up_rate": float(np.mean(y)) if len(y) else None,
+        "accuracy": accuracy,
+        "accuracy_ci_95": _wilson_interval(accuracy_successes, len(y)),
+        "baseline_accuracy": baseline_accuracy,
+        "majority_class_baseline_accuracy": baseline_accuracy,
+        "accuracy_delta": (
+            accuracy - baseline_accuracy
+            if accuracy is not None and baseline_accuracy is not None else None
+        ),
+        "accuracy_delta_ci_95": accuracy_delta_ci,
+        "balanced_accuracy": (
+            float(balanced_accuracy_score(y, predictions)) if both_classes else None
+        ),
+        "brier_score": brier,
+        "baseline_brier_score": baseline_brier,
+        "brier_improvement": (
+            baseline_brier - brier if brier is not None and baseline_brier is not None else None
+        ),
+        "brier_improvement_ci_95": brier_improvement_ci,
+        "expected_calibration_error": _expected_calibration_error(y, p),
+        "baseline_expected_calibration_error": _expected_calibration_error(y, baseline),
         "roc_auc": float(roc_auc_score(y, p)) if both_classes else None,
     }
 
 
-def _monthly_metrics(oof):
+def _group_metrics(oof, columns):
     result = {}
-    months = pd.to_datetime(oof["timestamp"], utc=True).dt.strftime("%Y-%m")
-    for month, rows in oof.groupby(months):
-        result[month] = _metrics(rows["target"], rows["probability"], rows["training_prior"])
+    if oof.empty:
+        return result
+    for keys, rows in oof.groupby(columns, dropna=False, sort=True):
+        if not isinstance(keys, tuple):
+            keys = (keys,)
+        key = "|".join(str(value) for value in keys)
+        result[key] = _metrics(rows["target"], rows["probability"], rows["baseline_probability"])
     return result
+
+
+def _prediction_reports(oof):
+    frame = oof.copy()
+    frame["month"] = pd.to_datetime(frame["timestamp"], utc=True).dt.strftime("%Y-%m")
+    return {
+        "overall": _metrics(frame["target"], frame["probability"], frame["baseline_probability"]),
+        "by_month": _group_metrics(frame, ["month"]),
+        "by_trend_regime": _group_metrics(frame, ["trend_regime"]),
+        "by_volatility_regime": _group_metrics(frame, ["volatility_regime"]),
+        "by_market_regime": _group_metrics(frame, ["market_regime"]),
+        "by_month_and_market_regime": _group_metrics(frame, ["month", "market_regime"]),
+    }
 
 
 def signal_from_probability(probability: float) -> str:
@@ -115,13 +224,44 @@ def predicted_direction(probability: float) -> str:
     return "UP" if probability >= 0.5 else "DOWN"
 
 
-def model_path(model_dir: str | Path, symbol: str, target: str, model_name: str) -> Path:
-    symbol_key = symbol.replace("/", "").replace(":", "").replace("-", "")
-    return Path(model_dir) / f"{symbol_key}__{target}__{model_name}.joblib"
+def _symbol_key(symbol):
+    return symbol.replace("/", "").replace(":", "").replace("-", "")
+
+
+def model_path(model_dir: str | Path, symbol: str, target: str, model_name: str, model_version: str) -> Path:
+    return Path(model_dir) / model_version / f"{_symbol_key(symbol)}__{target}__{model_name}.joblib"
+
+
+def _manifest_path(model_dir, symbol, model_version=None):
+    key = _symbol_key(symbol)
+    if model_version:
+        return Path(model_dir) / model_version / f"{key}__manifest.json"
+    return Path(model_dir) / f"{key}__latest.json"
+
+
+def _save_json(path, payload):
+    with atomic_output_path(Path(path)) as temp:
+        temp.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2), encoding="utf-8")
+
+
+def _code_version():
+    from . import __version__
+    return os.environ.get("GITHUB_SHA") or os.environ.get("CRYPTO_QUANT_GIT_SHA") or __version__
+
+
+def hash_ohlcv(candles):
+    canonical = candles.copy()
+    canonical["timestamp"] = pd.to_datetime(canonical["timestamp"], utc=True)
+    payload = canonical.to_csv(
+        index=False,
+        date_format="%Y-%m-%dT%H:%M:%S.%f%z",
+        float_format="%.12g",
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 def _save_artifact(path, payload):
-    with atomic_output_path(path) as temp:
+    with atomic_output_path(Path(path)) as temp:
         joblib.dump(payload, temp)
 
 
@@ -141,15 +281,15 @@ def _evaluate_target(
     min_move_bps: float,
     model_dir: str | Path | None,
     validation_id: str,
+    training_data_hash: str,
+    code_version: str,
 ):
     if folds < 2:
         raise ValueError("folds must be at least 2")
     features = make_features(candles)
     latest_features = _latest_features(features, symbol)
     labels = make_labels(candles, target=target, min_move_bps=min_move_bps)
-    metadata = pd.DataFrame({
-        "timestamp": pd.to_datetime(candles["timestamp"], utc=True),
-    })
+    metadata = pd.DataFrame({"timestamp": pd.to_datetime(candles["timestamp"], utc=True)})
     first = features.dropna().index[0]
     dataset = features.join(labels).join(metadata).loc[first:].iloc[:-1]
     if len(dataset) < 500:
@@ -170,51 +310,80 @@ def _evaluate_target(
         for fold in range(folds):
             start = initial_train + fold * fold_width
             end = len(dataset) if fold == folds - 1 else min(len(dataset), start + fold_width)
-            train = dataset.iloc[: start - 1].dropna(subset=[*FEATURE_COLUMNS, "target"])
+            train_features = dataset.iloc[: start - 1].dropna(subset=FEATURE_COLUMNS)
+            train = train_features.dropna(subset=["target"])
             test = dataset.iloc[start:end]
 
             fitted = _fit_calibrated_model(name, train)
-            part = test[["timestamp", "target"]].copy()
             training_prior = float(train["target"].mean())
-            part["training_prior"] = training_prior
+            thresholds = fit_regime_thresholds(train_features[FEATURE_COLUMNS])
+            regimes = make_market_regimes(test[FEATURE_COLUMNS], thresholds)
+            part = test[["timestamp", "target"]].copy()
+            part["baseline_probability"] = training_prior
             part["probability"] = np.nan
+            for column in REGIME_COLUMNS:
+                part[column] = regimes[column]
             valid = test[FEATURE_COLUMNS].dropna()
             if not valid.empty:
                 part.loc[valid.index, "probability"] = fitted.predict_proba(valid)[:, 1]
-            fold_metrics = _metrics(part["target"], part["probability"], part["training_prior"])
-            fold_reports.append({"fold": fold + 1, "training_up_rate": training_prior, **fold_metrics})
+            fold_metrics = _metrics(
+                part["target"], part["probability"], part["baseline_probability"]
+            )
+            fold_reports.append({
+                "fold": fold + 1,
+                "training_up_rate": training_prior,
+                **fold_metrics,
+            })
             oof_parts.append(part)
 
         oof = pd.concat(oof_parts).sort_values("timestamp").reset_index(drop=True)
         oof_by_model[name] = oof
 
-        final_training = dataset.dropna(subset=[*FEATURE_COLUMNS, "target"])
+        feature_training = dataset.dropna(subset=FEATURE_COLUMNS)
+        final_training = feature_training.dropna(subset=["target"])
+        final_prior = float(final_training["target"].mean())
+        final_regime_thresholds = fit_regime_thresholds(feature_training[FEATURE_COLUMNS])
         final_model = _fit_calibrated_model(name, final_training)
         latest_probability = float(
             final_model.predict_proba(latest_features[FEATURE_COLUMNS])[:, 1][0]
         )
+        latest_regime = make_market_regimes(
+            latest_features[FEATURE_COLUMNS], final_regime_thresholds
+        ).iloc[0].to_dict()
+
         if model_dir is not None:
-            _save_artifact(model_path(model_dir, symbol, target, name), {
-                "model": final_model,
-                "feature_columns": FEATURE_COLUMNS,
-                "model_name": name,
-                "symbol": symbol,
-                "target": target,
-                "validation_id": validation_id,
-                "training_first_open": pd.Timestamp(candles["timestamp"].iloc[0]).isoformat(),
-                "trained_through": (pd.Timestamp(candles["timestamp"].iloc[-1]) + FIVE_MINUTES).isoformat(),
-                "min_move_bps": min_move_bps,
-            })
+            _save_artifact(
+                model_path(model_dir, symbol, target, name, validation_id),
+                {
+                    "model": final_model,
+                    "feature_columns": FEATURE_COLUMNS,
+                    "model_name": name,
+                    "symbol": symbol,
+                    "target": target,
+                    "validation_id": validation_id,
+                    "model_version": validation_id,
+                    "training_first_open": pd.Timestamp(candles["timestamp"].iloc[0]).isoformat(),
+                    "trained_through": (
+                        pd.Timestamp(candles["timestamp"].iloc[-1]) + FIVE_MINUTES
+                    ).isoformat(),
+                    "training_up_rate": final_prior,
+                    "regime_thresholds": final_regime_thresholds,
+                    "training_data_hash": training_data_hash,
+                    "code_version": code_version,
+                    "min_move_bps": min_move_bps,
+                },
+            )
 
         model_reports[name] = {
-            "walk_forward_metrics": _metrics(oof["target"], oof["probability"], oof["training_prior"]),
-            "monthly_metrics": _monthly_metrics(oof),
+            "walk_forward_metrics": _prediction_reports(oof),
             "folds": fold_reports,
             "latest_prediction": {
                 "candle_timestamp": pd.Timestamp(candles["timestamp"].iloc[-1]).isoformat(),
                 "estimated_up_probability": latest_probability,
                 "estimated_down_probability": 1.0 - latest_probability,
+                "baseline_up_probability": final_prior,
                 "signal": signal_from_probability(latest_probability),
+                "market_regime": latest_regime,
             },
         }
 
@@ -227,24 +396,28 @@ def _evaluate_target(
         for name in model_names
     ]
     latest_probability = float(np.mean(latest_probabilities))
+    ensemble_reports = _prediction_reports(ensemble)
     return {
         "report": {
             "models": model_reports,
             "ensemble": {
-                "walk_forward_metrics": _metrics(ensemble["target"], ensemble["probability"], ensemble["training_prior"]),
-                "monthly_metrics": _monthly_metrics(ensemble),
+                **ensemble_reports,
                 "latest_up_probability": latest_probability,
                 "latest_down_probability": 1.0 - latest_probability,
+                "latest_baseline_up_probability": final_prior,
                 "latest_signal": signal_from_probability(latest_probability),
+                "latest_market_regime": latest_regime,
             },
         },
+        "regime_thresholds": final_regime_thresholds,
+        "training_up_rate": final_prior,
     }
 
 
 def run_direction_research(
     candles: pd.DataFrame,
     model_name: str = "both",
-    target: str = "forward_5m_return",
+    target: str = PRIMARY_TARGET,
     folds: int = 4,
     min_move_bps: float = 0.0,
     model_dir: str | Path | None = None,
@@ -258,8 +431,23 @@ def run_direction_research(
     names = list(MODEL_NAMES) if model_name == "both" else [model_name]
     history = closed_5m_history(candles)
     validation_id = uuid4().hex
-    result = _evaluate_target(history, target, symbol, names, folds, min_move_bps, model_dir, validation_id)
-    return {"symbol": symbol, "target": target, "history_bars": len(history), **result["report"]}
+    digest = hash_ohlcv(history)
+    code_version = _code_version()
+    result = _evaluate_target(
+        history, target, symbol, names, folds, min_move_bps,
+        model_dir, validation_id, digest, code_version,
+    )
+    return {
+        "symbol": symbol,
+        "target": target,
+        "primary_target": PRIMARY_TARGET,
+        "history_bars": len(history),
+        "validation_id": validation_id,
+        "model_version": validation_id,
+        "training_data_hash": digest,
+        "code_version": code_version,
+        **result["report"],
+    }
 
 
 def run_multi_symbol_research(
@@ -269,48 +457,80 @@ def run_multi_symbol_research(
     min_move_bps: float = 0.0,
     model_dir: str | Path = "models",
 ) -> dict:
-    """Train and validate prediction models for multiple symbols and both targets."""
+    """Train frozen prediction artifacts and walk-forward reports for each symbol."""
     if model_name not in ("both", *MODEL_NAMES):
         raise ValueError("model_name must be both, logistic, or boosting")
     if not candles_by_symbol:
         raise ValueError("At least one symbol is required")
     names = list(MODEL_NAMES) if model_name == "both" else [model_name]
+    validation_id = uuid4().hex
+    code_version = _code_version()
     symbol_results = {}
 
     for symbol, source in candles_by_symbol.items():
         candles = closed_5m_history(source)
-        validation_id = uuid4().hex
+        digest = hash_ohlcv(candles)
         target_results = {}
+        target_metadata = {}
         for target in TARGETS:
             evaluated = _evaluate_target(
-                candles, target, symbol, names, folds, min_move_bps, model_dir, validation_id
+                candles, target, symbol, names, folds, min_move_bps,
+                model_dir, validation_id, digest, code_version,
             )
             target_results[target] = evaluated["report"]
+            target_metadata[target] = {
+                "training_up_rate": evaluated["training_up_rate"],
+                "regime_thresholds": evaluated["regime_thresholds"],
+            }
 
-        color = make_labels(candles, "next_candle_color", min_move_bps)
+        color = make_labels(candles, PRIMARY_TARGET, min_move_bps)
         forward = make_labels(candles, "forward_5m_return", min_move_bps)
         comparable = color.notna() & forward.notna()
         history_days = len(candles) / 288
+        manifest = {
+            "symbol": symbol,
+            "model_version": validation_id,
+            "validation_id": validation_id,
+            "models": names,
+            "targets": list(TARGETS),
+            "primary_target": PRIMARY_TARGET,
+            "training_first_open": candles["timestamp"].iloc[0].isoformat(),
+            "trained_through": (candles["timestamp"].iloc[-1] + FIVE_MINUTES).isoformat(),
+            "training_data_hash": digest,
+            "code_version": code_version,
+            "min_move_bps": min_move_bps,
+            "target_metadata": target_metadata,
+        }
+        if model_dir is not None:
+            _save_json(_manifest_path(model_dir, symbol, validation_id), manifest)
+            _save_json(_manifest_path(model_dir, symbol), {"model_version": validation_id})
+
         symbol_results[symbol] = {
             "history": {
                 "bars": len(candles),
                 "days": round(history_days, 2),
                 "first_open": candles["timestamp"].iloc[0].isoformat(),
                 "last_open": candles["timestamp"].iloc[-1].isoformat(),
-                "last_close": (candles["timestamp"].iloc[-1] + FIVE_MINUTES).isoformat(),
+                "last_close": manifest["trained_through"],
                 "meets_90_day_recommendation": len(candles) >= 90 * 288,
             },
             "targets": target_results,
             "target_agreement": {
                 "comparable_bars": int(comparable.sum()),
-                "fraction": float(color[comparable].eq(forward[comparable]).mean()) if comparable.any() else None,
+                "fraction": float(color[comparable].eq(forward[comparable]).mean())
+                if comparable.any() else None,
             },
             "validation_id": validation_id,
+            "model_version": validation_id,
+            "training_data_hash": digest,
+            "code_version": code_version,
         }
 
     return {
         "exchange": "Binance Spot",
         "timeframe": "5m",
+        "primary_target": PRIMARY_TARGET,
+        "auxiliary_targets": [target for target in TARGETS if target != PRIMARY_TARGET],
         "symbols": symbol_results,
         "configuration": {
             "models": names,
@@ -318,51 +538,78 @@ def run_multi_symbol_research(
             "walk_forward_folds": folds,
             "min_move_bps": min_move_bps,
             "recommended_history_days": 90,
+            "confidence_interval_method": (
+                f"95% circular moving-block bootstrap; {BOOTSTRAP_BLOCK_BARS}-bar blocks; "
+                f"{BOOTSTRAP_RESAMPLES} resamples"
+            ),
         },
-        "warning": "Predictions are research estimates, not guarantees. Historical validation does not prove future performance.",
+        "warning": (
+            "Historical walk-forward results are not live forward evidence. "
+            "The model version and training data hash are frozen for subsequent predictions."
+        ),
     }
 
 
-def required_history_start(model_dir: str | Path, symbol: str) -> pd.Timestamp:
-    starts = []
-    for target in TARGETS:
-        for name in MODEL_NAMES:
-            path = model_path(model_dir, symbol, target, name)
-            if path.exists():
-                artifact = joblib.load(path)
-                starts.append(pd.Timestamp(artifact["training_first_open"]))
-    if not starts:
-        raise ValueError(f"{symbol}: train prediction models before running predict")
-    return min(starts)
+def load_model_manifest(model_dir, symbol, model_version=None):
+    pointer = _manifest_path(model_dir, symbol).read_text(encoding="utf-8")
+    if model_version is None:
+        model_version = json.loads(pointer)["model_version"]
+    path = _manifest_path(model_dir, symbol, model_version)
+    if not path.exists():
+        raise ValueError(f"{symbol}: model manifest {model_version} was not found")
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    if manifest["symbol"] != symbol or manifest["model_version"] != model_version:
+        raise ValueError(f"{symbol}: model manifest identity mismatch")
+    return manifest
+
+
+def load_prediction_bundle(model_dir, symbol, model_version=None, model_names=None):
+    manifest = load_model_manifest(model_dir, symbol, model_version)
+    names = model_names or manifest["models"]
+    if not names or len(set(names)) != len(names) or not set(names).issubset(manifest["models"]):
+        raise ValueError(f"{symbol}: requested models are not present in this frozen model version")
+    artifacts = {}
+    for target in manifest["targets"]:
+        for name in names:
+            path = model_path(model_dir, symbol, target, name, manifest["model_version"])
+            if not path.exists():
+                raise ValueError(f"{symbol}: missing frozen model artifact {path}")
+            artifact = joblib.load(path)
+            if (
+                artifact["validation_id"] != manifest["validation_id"]
+                or artifact["training_data_hash"] != manifest["training_data_hash"]
+                or artifact["code_version"] != manifest["code_version"]
+            ):
+                raise ValueError(f"{symbol}: model artifact does not match its frozen manifest")
+            artifacts[(target, name)] = artifact
+    return {"manifest": manifest, "models": names, "artifacts": artifacts}
+
+
+def required_history_start(model_dir: str | Path, symbol: str, model_version=None) -> pd.Timestamp:
+    manifest = load_model_manifest(model_dir, symbol, model_version)
+    return pd.Timestamp(manifest["training_first_open"])
 
 
 def predict_latest_from_artifacts(
     candles: pd.DataFrame,
     symbol: str,
-    model_dir: str | Path,
+    model_dir: str | Path | None = None,
     model_names: list[str] | None = None,
+    model_bundle: dict | None = None,
 ) -> dict:
-    """Predict both five-minute targets using trained models; no refit occurs."""
+    """Predict with an already frozen bundle; this function never fits or reloads models."""
     candles = closed_5m_history(candles)
-    available = [
-        name for name in MODEL_NAMES
-        if all(model_path(model_dir, symbol, target, name).exists() for target in TARGETS)
-    ]
-    names = model_names or available
-    if not names or len(set(names)) != len(names) or not set(names).issubset(available):
-        raise ValueError(f"{symbol}: matching trained models for both targets are required")
+    if model_bundle is None:
+        if model_dir is None:
+            raise ValueError("model_dir or a preloaded model_bundle is required")
+        model_bundle = load_prediction_bundle(model_dir, symbol, model_names)
+    manifest = model_bundle["manifest"]
+    names = model_bundle["models"]
+    artifacts = model_bundle["artifacts"]
+    if manifest["symbol"] != symbol:
+        raise ValueError(f"{symbol}: frozen model bundle belongs to another symbol")
 
-    artifacts = {
-        (target, name): joblib.load(model_path(model_dir, symbol, target, name))
-        for target in TARGETS for name in names
-    }
-    validation_ids = {item["validation_id"] for item in artifacts.values()}
-    first_opens = {pd.Timestamp(item["training_first_open"]) for item in artifacts.values()}
-    trained_through = {pd.Timestamp(item["trained_through"]) for item in artifacts.values()}
-    if len(validation_ids) != 1 or len(first_opens) != 1 or len(trained_through) != 1:
-        raise ValueError(f"{symbol}: model artifacts do not belong to the same training run")
-
-    first_open = next(iter(first_opens))
+    first_open = pd.Timestamp(manifest["training_first_open"])
     if candles["timestamp"].iloc[0] > first_open:
         raise ValueError(f"{symbol}: prediction requires history from {first_open}")
     candles = candles.loc[candles["timestamp"] >= first_open].reset_index(drop=True)
@@ -370,37 +617,56 @@ def predict_latest_from_artifacts(
         raise ValueError(f"{symbol}: required training history is incomplete")
     candle_open = candles["timestamp"].iloc[-1]
     feature_close = candle_open + FIVE_MINUTES
-    if feature_close < next(iter(trained_through)):
+    if feature_close < pd.Timestamp(manifest["trained_through"]):
         raise ValueError(f"{symbol}: model was trained after this prediction cutoff")
 
     latest = _latest_features(make_features(candles), symbol)
     predictions = {}
-    thresholds = {float(item["min_move_bps"]) for item in artifacts.values()}
-    if len(thresholds) != 1:
-        raise ValueError(f"{symbol}: model targets use different neutral thresholds")
-    for target in TARGETS:
+    for target in manifest["targets"]:
         model_probabilities = {}
+        target_artifacts = [artifacts[(target, name)] for name in names]
+        baseline_values = {float(item["training_up_rate"]) for item in target_artifacts}
+        if len(baseline_values) != 1:
+            raise ValueError(f"{symbol}: model baselines differ within the frozen target")
+        baseline_probability = next(iter(baseline_values))
         for name in names:
             artifact = artifacts[(target, name)]
-            probability = float(
+            model_probabilities[name] = float(
                 artifact["model"].predict_proba(latest[artifact["feature_columns"]])[:, 1][0]
             )
-            model_probabilities[name] = probability
-        average = float(np.mean(list(model_probabilities.values())))
+        probability = float(np.mean(list(model_probabilities.values())))
         predictions[target] = {
-            "up_probability": average,
-            "down_probability": 1.0 - average,
-            "predicted_direction": predicted_direction(average),
-            "signal": signal_from_probability(average),
+            "up_probability": probability,
+            "down_probability": 1.0 - probability,
+            "predicted_direction": predicted_direction(probability),
+            "signal": signal_from_probability(probability),
             "model_probabilities": model_probabilities,
+            "baseline_probability_up": baseline_probability,
+            "baseline_direction": predicted_direction(baseline_probability),
         }
 
-    directions = [predictions[target]["predicted_direction"] for target in TARGETS]
-    predictions["combined_signal"] = directions[0] if directions[0] == directions[1] else "MIXED"
-    predictions["symbol"] = symbol
-    predictions["candle_timestamp"] = candle_open.isoformat()
-    predictions["target_open_time"] = feature_close.isoformat()
-    predictions["target_close_time"] = (feature_close + FIVE_MINUTES).isoformat()
-    predictions["min_move_bps"] = next(iter(thresholds))
-    predictions["validation_id"] = next(iter(validation_ids))
+    primary_artifact = artifacts[(manifest["primary_target"], names[0])]
+    regimes = make_market_regimes(
+        latest[primary_artifact["feature_columns"]],
+        primary_artifact["regime_thresholds"],
+    ).iloc[0].to_dict()
+    directions = [predictions[target]["predicted_direction"] for target in manifest["targets"]]
+    predictions.update({
+        "symbol": symbol,
+        "candle_timestamp": candle_open.isoformat(),
+        "target_open_time": feature_close.isoformat(),
+        "target_close_time": (feature_close + FIVE_MINUTES).isoformat(),
+        "min_move_bps": float(manifest["min_move_bps"]),
+        "validation_id": manifest["validation_id"],
+        "model_version": manifest["model_version"],
+        "training_data_hash": manifest["training_data_hash"],
+        "prediction_data_hash": hash_ohlcv(candles),
+        "code_version": manifest["code_version"],
+        "training_first_open": manifest["training_first_open"],
+        "trained_through": manifest["trained_through"],
+        "market_regime": regimes,
+        "combined_signal": (
+            directions[0] if len(set(directions)) == 1 else "MIXED"
+        ),
+    })
     return predictions
