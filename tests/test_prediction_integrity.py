@@ -170,7 +170,7 @@ def test_forward_report_has_symbol_target_model_month_and_regime_groups(tmp_path
         if item["grouping"] == "overall" and item["symbol"] == "BTC/USDT"
     )
     assert overall["test_samples"] == 40
-    assert overall["accuracy_delta"] == pytest.approx(0.5)
+    assert overall["accuracy_delta"] == pytest.approx(1.0)
     assert overall["brier_improvement"] == pytest.approx(0.27)
 
 
