@@ -162,7 +162,7 @@ def test_forward_report_has_symbol_target_model_month_and_regime_groups(tmp_path
             **row,
             "model_version": "frozen-v2",
             "validation_id": "frozen-v2",
-            "observed_at": (candles.timestamp.iloc[i + 1] + data.FIVE_MINUTES).isoformat(),
+            "observed_at": (candles.timestamp.iloc[i + 1] + pd.Timedelta(seconds=1)).isoformat(),
             "probability_up": 0.3,
             "predicted_direction": "DOWN",
             "signal": "DOWN",
