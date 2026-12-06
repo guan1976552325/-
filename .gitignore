@@ -4,13 +4,8 @@ __pycache__/
 .venv/
 venv/
 .env
-models/*__paper.json
-results/paper_signals.csv
-results/paper_signals.csv.lock
 data/*.csv
 models/*.joblib
 results/*.json
-
-models/*.joblib
-results/*.json
-data/*.csv
+results/predictions.csv
+results/predictions.csv.lock
