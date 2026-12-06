@@ -30,6 +30,7 @@ def test_multi_asset_walk_forward_creates_frozen_auditable_models(tmp_path):
         model_name="logistic",
         folds=3,
         model_dir=tmp_path,
+        walk_forward_output=tmp_path / "walk_forward_predictions.csv",
     )
     assert result["primary_target"] == PRIMARY_TARGET
     assert result["auxiliary_targets"] == ["forward_5m_return"]
@@ -53,6 +54,12 @@ def test_multi_asset_walk_forward_creates_frozen_auditable_models(tmp_path):
     assert len(versions) == 1
     version = next(iter(versions))
     assert len(list(tmp_path.rglob("*.joblib"))) == 4
+    audit = pd.read_csv(tmp_path / "walk_forward_predictions.csv")
+    assert {
+        "symbol", "target_name", "model", "model_version", "validation_id",
+        "probability_up", "baseline_probability_up", "market_regime",
+        "training_data_hash", "code_version",
+    }.issubset(audit.columns)
 
     bundle = load_prediction_bundle(tmp_path, "BTC/USDT", version, ["logistic"])
     prediction = predict_latest_from_artifacts(btc, "BTC/USDT", model_bundle=bundle)
