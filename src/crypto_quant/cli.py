@@ -57,6 +57,7 @@ def build_parser():
     research.add_argument("--min-move-bps", type=float, default=0.0)
     research.add_argument("--model-dir", default="models")
     research.add_argument("--output", default="results/direction_research.json")
+    research.add_argument("--walk-forward-output", default="results/walk_forward_predictions.csv")
 
     predict = commands.add_parser("predict", help="continuously predict newly completed five-minute candles")
     predict.add_argument("--symbols", nargs="+", default=DEFAULT_SYMBOLS)
@@ -246,6 +247,7 @@ def main():
             folds=args.folds,
             min_move_bps=args.min_move_bps,
             model_dir=args.model_dir,
+            walk_forward_output=args.walk_forward_output,
         )
         output = Path(args.output)
         report = json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False)
