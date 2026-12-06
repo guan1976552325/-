@@ -426,6 +426,8 @@ def _evaluate_target(
         },
         "regime_thresholds": final_regime_thresholds,
         "training_up_rate": final_prior,
+        "oof_by_model": oof_by_model,
+        "ensemble_oof": ensemble,
     }
 
 
@@ -471,6 +473,7 @@ def run_multi_symbol_research(
     folds: int = 4,
     min_move_bps: float = 0.0,
     model_dir: str | Path = "models",
+    walk_forward_output: str | Path | None = None,
 ) -> dict:
     """Train frozen prediction artifacts and walk-forward reports for each symbol."""
     if model_name not in ("both", *MODEL_NAMES):
@@ -481,6 +484,7 @@ def run_multi_symbol_research(
     validation_id = uuid4().hex
     code_version = _code_version()
     symbol_results = {}
+    audit_rows = []
 
     for symbol, source in candles_by_symbol.items():
         candles = closed_5m_history(source)
@@ -493,6 +497,38 @@ def run_multi_symbol_research(
                 model_dir, validation_id, digest, code_version,
             )
             target_results[target] = evaluated["report"]
+            for model_key, model_oof in {
+                **evaluated["oof_by_model"],
+                "ensemble": evaluated["ensemble_oof"],
+            }.items():
+                audit = model_oof.copy()
+                audit["symbol"] = symbol
+                audit["target_name"] = target
+                audit["model"] = model_key
+                audit["model_version"] = validation_id
+                audit["validation_id"] = validation_id
+                audit["month"] = pd.to_datetime(audit["timestamp"], utc=True).dt.strftime("%Y-%m")
+                audit["probability_up"] = audit["probability"]
+                audit["baseline_probability_up"] = audit["baseline_probability"]
+                audit["predicted_direction"] = np.where(
+                    np.isfinite(audit["probability"]),
+                    np.where(audit["probability"] >= 0.5, "UP", "DOWN"),
+                    "NOT_SCORED",
+                )
+                audit["actual_direction"] = np.where(
+                    audit["target"].isna(),
+                    "FLAT",
+                    np.where(audit["target"] >= 0.5, "UP", "DOWN"),
+                )
+                audit["training_data_hash"] = digest
+                audit["code_version"] = code_version
+                audit_rows.append(audit[[
+                    "symbol", "target_name", "model", "model_version", "validation_id",
+                    "timestamp", "month", "probability_up", "baseline_probability_up",
+                    "predicted_direction", "actual_direction", "target",
+                    "trend_regime", "volatility_regime", "market_regime",
+                    "training_data_hash", "code_version",
+                ]])
             target_metadata[target] = {
                 "training_up_rate": evaluated["training_up_rate"],
                 "regime_thresholds": evaluated["regime_thresholds"],
@@ -541,9 +577,18 @@ def run_multi_symbol_research(
             "code_version": code_version,
         }
 
+    if walk_forward_output is not None:
+        audit_frame = pd.concat(audit_rows, ignore_index=True)
+        audit_path = Path(walk_forward_output)
+        with atomic_output_path(audit_path) as temp:
+            audit_frame.to_csv(temp, index=False)
+
     return {
         "exchange": "Binance Spot",
         "timeframe": "5m",
+        "walk_forward_predictions_file": (
+            str(walk_forward_output) if walk_forward_output is not None else None
+        ),
         "primary_target": PRIMARY_TARGET,
         "auxiliary_targets": [target for target in TARGETS if target != PRIMARY_TARGET],
         "symbols": symbol_results,
