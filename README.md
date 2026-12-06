@@ -50,7 +50,7 @@ walk-forward 每一折只用该折训练区间拟合波动阈值，再应用到�
 
     crypto-quant report --db results/predictions.sqlite --output results/forward_report.json
 
-历史 walk-forward 的逐根预测和市场状态保存在 results/walk_forward_predictions.csv；每行包含模型版本、验证折、折内训练数据哈希、全量训练数据哈希、代码版本、实际标签、基准概率和市场状态。报告按 symbol × target × model × month × regime 分层，包含样本数、准确率、平衡准确率、基准准确率、准确率增量、Brier、基准 Brier、Brier 改善、ECE 和 95% 置信区间。准确率增量、Brier 改善和 ECE 改善的区间采用 12 根 K 线区块的 circular moving-block bootstrap，400 次重采样。
+历史 walk-forward 的逐根预测和市场状态保存在 results/walk_forward_predictions.csv；每行包含模型版本、验证折、折内训练数据哈希、全量训练数据哈希、代码版本、实际标签、基准概率和市场状态。报告按 symbol × target × model_version × model × month × regime 分层，不会把不同冻结版本的前向结果混在一起，包含样本数、准确率、平衡准确率、基准准确率、准确率增量、Brier、基准 Brier、Brier 改善、ECE 和 95% 置信区间。准确率增量、Brier 改善和 ECE 改善的区间采用 12 根 K 线区块的 circular moving-block bootstrap，400 次重采样。
 
 ## 结论门槛
 
