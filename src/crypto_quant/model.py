@@ -650,7 +650,7 @@ def run_multi_symbol_research(
             "min_move_bps": min_move_bps,
             "recommended_history_days": 90,
             "confidence_interval_method": (
-                f"95% circular moving-block bootstrap; {BOOTSTRAP_BLOCK_BARS}-bar blocks; "
+                f"95% circular moving-block bootstrap; up to {BOOTSTRAP_BLOCK_BARS} contiguous five-minute bars; "
                 f"{BOOTSTRAP_RESAMPLES} resamples"
             ),
         },
