@@ -3,9 +3,9 @@ import json
 import sqlite3
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
+from .data import atomic_output_path, closed_5m_history
 from .features import TARGETS
 from .model import PRIMARY_TARGET, _metrics
 
@@ -83,7 +83,7 @@ def record_predictions(path, rows):
 def score_pending_predictions(path, symbol, candles):
     """Score each target/model row independently once its target candle is closed."""
     initialize_ledger(path)
-    indexed = candles.set_index("timestamp")
+    indexed = closed_5m_history(candles).set_index("timestamp")
     now = pd.Timestamp.now(tz="UTC").isoformat()
     scored = 0
     with _connect(path) as connection:
@@ -154,6 +154,21 @@ def build_forward_report(path, output=None):
                FROM predictions
                WHERE actual_label IS NOT NULL
                ORDER BY symbol, target, model, candle_timestamp"""
+        ).fetchall()
+        lineage_rows = connection.execute(
+            """SELECT symbol, target, model, model_version, validation_id,
+                      training_data_hash, code_version
+               FROM predictions
+               GROUP BY symbol, target, model, model_version, validation_id,
+                        training_data_hash, code_version
+               ORDER BY symbol, target, model, model_version"""
+        ).fetchall()
+        hash_counts = connection.execute(
+            """SELECT symbol, target, model, model_version,
+                      COUNT(*) AS prediction_rows,
+                      COUNT(DISTINCT prediction_data_hash) AS unique_prediction_data_hashes
+               FROM predictions
+               GROUP BY symbol, target, model, model_version"""
         ).fetchall()
 
     columns = [
@@ -254,6 +269,8 @@ def build_forward_report(path, output=None):
         "generated_at": pd.Timestamp.now(tz="UTC").isoformat(),
         "database": str(path),
         "primary_target": PRIMARY_TARGET,
+        "model_lineage": [dict(row) for row in lineage_rows],
+        "prediction_hash_coverage": [dict(row) for row in hash_counts],
         "auxiliary_targets": [target for target in TARGETS if target != PRIMARY_TARGET],
         "confidence_interval_method": "95% circular moving-block bootstrap; 12-bar blocks; 400 resamples",
         "acceptance_minimums": {
@@ -271,9 +288,9 @@ def build_forward_report(path, output=None):
     }
     if output is not None:
         output = Path(output)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(
-            json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False),
-            encoding="utf-8",
-        )
+        with atomic_output_path(output) as temp:
+            temp.write_text(
+                json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False),
+                encoding="utf-8",
+            )
     return report
