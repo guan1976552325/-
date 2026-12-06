@@ -279,7 +279,11 @@ def build_forward_report(path, output=None):
             latest_version = (
                 subset.sort_values("observed_at").iloc[-1]["model_version"]
             )
-        latest = by_version.get(latest_version, acceptance_for_version(subset, None))
+        latest = (
+            by_version[latest_version]
+            if latest_version is not None
+            else acceptance_for_version(subset, None)
+        )
         acceptance[symbol] = {
             **latest,
             "latest_model_version": latest_version,
