@@ -7,7 +7,7 @@ import pytest
 
 from crypto_quant import cli, data
 from crypto_quant.features import fit_regime_thresholds, make_features, make_market_regimes
-from crypto_quant.ledger import build_forward_report, record_predictions, score_pending_predictions
+from crypto_quant.ledger import _observed_sample_days, build_forward_report, record_predictions, score_pending_predictions
 from crypto_quant.model import _metrics
 
 
@@ -214,3 +214,13 @@ def test_cli_exposes_research_predict_and_report_only():
     assert parser.parse_args(["report"]).command == "report"
     with pytest.raises(SystemExit):
         parser.parse_args(["paper", "--once"])
+
+
+def test_observed_sample_days_does_not_count_gaps_as_forward_evidence():
+    sparse = pd.DataFrame({
+        "target_close_time": [
+            "2026-11-01T00:05:00Z",
+            "2026-11-30T00:05:00Z",
+        ]
+    })
+    assert _observed_sample_days(sparse) == 2
