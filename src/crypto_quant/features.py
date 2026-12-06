@@ -121,3 +121,52 @@ def make_labels(
     labels.loc[future_return < -threshold] = 0.0
     times = pd.to_datetime(candles["timestamp"], utc=True)
     return labels.where(times.shift(-1) - times == FIVE_MINUTES)
+
+
+REGIME_COLUMNS = ["trend_regime", "volatility_regime", "market_regime"]
+TREND_THRESHOLD = 0.001
+
+
+def fit_regime_thresholds(training_features: pd.DataFrame) -> dict:
+    """Fit volatility cutoffs on training data only; never inspect the test window."""
+    volatility = pd.to_numeric(
+        training_features["volatility_48"], errors="coerce"
+    ).dropna()
+    if len(volatility) < 100:
+        raise ValueError("At least 100 training volatility observations are required")
+    return {
+        "trend_threshold": TREND_THRESHOLD,
+        "volatility_low": float(volatility.quantile(1 / 3)),
+        "volatility_high": float(volatility.quantile(2 / 3)),
+    }
+
+
+def make_market_regimes(features: pd.DataFrame, thresholds: dict) -> pd.DataFrame:
+    """Classify trend and volatility using current features and frozen past cutoffs."""
+    trend_threshold = float(thresholds["trend_threshold"])
+    low = float(thresholds["volatility_low"])
+    high = float(thresholds["volatility_high"])
+    if not (np.isfinite(trend_threshold) and trend_threshold >= 0):
+        raise ValueError("Invalid trend threshold")
+    if not (np.isfinite(low) and np.isfinite(high) and 0 <= low <= high):
+        raise ValueError("Invalid volatility thresholds")
+
+    trend_gap = pd.to_numeric(features["ema_gap_1h_3_12"], errors="coerce")
+    volatility = pd.to_numeric(features["volatility_48"], errors="coerce")
+    trend = pd.Series("RANGE", index=features.index, dtype="object")
+    trend.loc[trend_gap > trend_threshold] = "UP"
+    trend.loc[trend_gap < -trend_threshold] = "DOWN"
+    trend.loc[~np.isfinite(trend_gap)] = "UNKNOWN"
+
+    volatility_state = pd.Series("HIGH", index=features.index, dtype="object")
+    volatility_state.loc[volatility <= low] = "LOW"
+    volatility_state.loc[(volatility > low) & (volatility <= high)] = "MID"
+    volatility_state.loc[~np.isfinite(volatility)] = "UNKNOWN"
+
+    market = trend + "_" + volatility_state
+    market.loc[(trend == "UNKNOWN") | (volatility_state == "UNKNOWN")] = "UNKNOWN"
+    return pd.DataFrame({
+        "trend_regime": trend,
+        "volatility_regime": volatility_state,
+        "market_regime": market,
+    }, index=features.index)
