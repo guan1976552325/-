@@ -1,10 +1,27 @@
-import csv
+import sqlite3
 
 import ccxt
+import numpy as np
 import pandas as pd
 import pytest
 
-from crypto_quant import cli, data, model
+from crypto_quant import cli, data
+from crypto_quant.features import fit_regime_thresholds, make_features, make_market_regimes
+from crypto_quant.ledger import build_forward_report, record_predictions, score_pending_predictions
+from crypto_quant.model import _metrics
+
+
+def sample_candles(n=900, seed=17):
+    rng = np.random.default_rng(seed)
+    close = 100 * np.exp(np.cumsum(rng.normal(0, 0.002, n)))
+    open_price = close * (1 + rng.normal(0, 0.0005, n))
+    high = np.maximum(open_price, close) * 1.001
+    low = np.minimum(open_price, close) * 0.999
+    return pd.DataFrame({
+        "timestamp": pd.date_range("2024-01-01", periods=n, freq="5min", tz="UTC"),
+        "open": open_price, "high": high, "low": low,
+        "close": close, "volume": rng.uniform(10, 100, n),
+    })
 
 
 @pytest.mark.parametrize("string_timestamp", [False, True])
@@ -38,40 +55,70 @@ def test_binance_download_normalizes_integer_and_string_timestamps(monkeypatch, 
     assert result.timestamp.iloc[-1] == boundary - pd.Timedelta(minutes=5)
 
 
-def test_prediction_log_deduplicates_same_symbol_and_candle(tmp_path):
-    path = tmp_path / "predictions.csv"
-    row = {
-        "symbol": "BTC/USDT",
-        "observed_at": "2026-12-05T11:31:38Z",
-        "candle_timestamp": "2026-12-05T11:25:00Z",
-        "next_candle_color_up_probability": 0.6,
+def test_market_regimes_use_training_only_thresholds():
+    features = make_features(sample_candles())
+    train = features.iloc[:600]
+    thresholds = fit_regime_thresholds(train)
+    regimes = make_market_regimes(features.iloc[600:], thresholds)
+    assert set(regimes.trend_regime).issubset({"UP", "DOWN", "RANGE", "UNKNOWN"})
+    assert set(regimes.volatility_regime).issubset({"LOW", "MID", "HIGH", "UNKNOWN"})
+    assert set(regimes.market_regime).issubset({
+        "UP_LOW", "UP_MID", "UP_HIGH",
+        "DOWN_LOW", "DOWN_MID", "DOWN_HIGH",
+        "RANGE_LOW", "RANGE_MID", "RANGE_HIGH", "UNKNOWN",
+    })
+    changed_future = features.iloc[600:].copy()
+    changed_future["volatility_48"] = 999
+    assert fit_regime_thresholds(train) == thresholds
+    assert make_market_regimes(changed_future, thresholds).volatility_regime.eq("HIGH").all()
+
+
+def _prediction_row(symbol, target, model, candle_time, target_time, market_regime="UP_LOW"):
+    return {
+        "symbol": symbol,
+        "target": target,
+        "model": model,
+        "model_version": "frozen-v1",
+        "validation_id": "frozen-v1",
+        "observed_at": (candle_time + data.FIVE_MINUTES).isoformat(),
+        "candle_timestamp": candle_time.isoformat(),
+        "target_open_time": target_time.isoformat(),
+        "target_close_time": (target_time + data.FIVE_MINUTES).isoformat(),
+        "seconds_after_source_close": 1.0,
+        "probability_up": 0.7,
+        "predicted_direction": "UP",
+        "signal": "UP",
+        "baseline_probability_up": 0.5,
+        "baseline_direction": "UP",
+        "training_up_rate": 0.5,
+        "trend_regime": "UP",
+        "volatility_regime": "LOW",
+        "market_regime": market_regime,
+        "min_move_bps": 0.0,
+        "training_data_hash": "a" * 64,
+        "prediction_data_hash": "b" * 64,
+        "code_version": "0.3.1",
     }
-    assert cli._append_prediction(path, row)
-    assert not cli._append_prediction(path, row)
-    with path.open(newline="", encoding="utf-8") as file:
-        rows = list(csv.DictReader(file))
-    assert len(rows) == 1
 
 
-def test_prediction_outcomes_are_scored_only_after_target_candle_closes(tmp_path):
-    path = tmp_path / "predictions.csv"
+def test_sqlite_ledger_deduplicates_and_scores_each_target_independently(tmp_path):
+    path = tmp_path / "predictions.sqlite"
     source_time = pd.Timestamp("2026-12-05T11:25:00Z")
     target_time = source_time + data.FIVE_MINUTES
-    row = {
-        "symbol": "BTC/USDT",
-        "observed_at": "2026-12-05T11:30:02Z",
-        "candle_timestamp": source_time.isoformat(),
-        "target_open_time": target_time.isoformat(),
-        "min_move_bps": 0,
-        "next_candle_color_predicted": "UP",
-        "forward_5m_return_predicted": "UP",
-        "next_candle_color_actual": "",
-        "next_candle_color_correct": "",
-        "forward_5m_return_actual": "",
-        "forward_5m_return_correct": "",
-        "scored_at": "",
-    }
-    cli._append_prediction(path, row)
+    rows = [
+        _prediction_row("BTC/USDT", "next_candle_color", "ensemble", source_time, target_time),
+        _prediction_row("BTC/USDT", "forward_5m_return", "ensemble", source_time, target_time),
+    ]
+    assert record_predictions(path, rows) == 2
+    assert record_predictions(path, rows) == 0
+
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            """UPDATE predictions SET actual_direction='UP', actual_label=1,
+               is_correct=1, scored_at='already-scored'
+               WHERE target='next_candle_color'"""
+        )
+
     candles = pd.DataFrame({
         "timestamp": [source_time, target_time],
         "open": [100.0, 102.0],
@@ -80,21 +127,69 @@ def test_prediction_outcomes_are_scored_only_after_target_candle_closes(tmp_path
         "close": [101.0, 103.0],
         "volume": [10.0, 12.0],
     })
-    assert cli._score_predictions(path, "BTC/USDT", candles) == 1
-    with path.open(newline="", encoding="utf-8") as file:
-        scored = next(csv.DictReader(file))
-    assert scored["next_candle_color_actual"] == "UP"
-    assert scored["next_candle_color_correct"] == "true"
-    assert scored["forward_5m_return_actual"] == "UP"
-    assert scored["forward_5m_return_correct"] == "true"
-    assert scored["scored_at"]
+    assert score_pending_predictions(path, "BTC/USDT", candles) == 1
+    with sqlite3.connect(path) as connection:
+        actuals = dict(connection.execute(
+            "SELECT target, actual_direction FROM predictions"
+        ).fetchall())
+    assert actuals == {
+        "next_candle_color": "UP",
+        "forward_5m_return": "UP",
+    }
 
 
-def test_cli_exposes_prediction_not_paper_trading():
+def test_forward_report_has_symbol_target_model_month_and_regime_groups(tmp_path):
+    path = tmp_path / "predictions.sqlite"
+    start = pd.Timestamp("2026-11-01T00:00:00Z")
+    candles = pd.DataFrame({
+        "timestamp": pd.date_range(start, periods=41, freq="5min"),
+        "open": [100.0] * 41,
+        "high": [102.0] * 41,
+        "low": [99.0] * 41,
+        "close": [101.0] * 41,
+        "volume": [10.0] * 41,
+    })
+    rows = [
+        _prediction_row(
+            "BTC/USDT", "next_candle_color", "ensemble",
+            candles.timestamp.iloc[i], candles.timestamp.iloc[i + 1],
+        )
+        for i in range(40)
+    ]
+    assert record_predictions(path, rows) == 40
+    assert score_pending_predictions(path, "BTC/USDT", candles) == 40
+
+    output = tmp_path / "forward_report.json"
+    report = build_forward_report(path, output)
+    assert output.exists()
+    assert report["primary_target"] == "next_candle_color"
+    assert report["acceptance_by_symbol"]["BTC/USDT"]["status"] == "INSUFFICIENT_DATA"
+    assert any(item["grouping"] == "month_and_regime" for item in report["stratified_metrics"])
+    overall = next(
+        item for item in report["stratified_metrics"]
+        if item["grouping"] == "overall" and item["symbol"] == "BTC/USDT"
+    )
+    assert overall["test_samples"] == 40
+    assert overall["accuracy_delta"] == pytest.approx(0.5)
+    assert overall["brier_improvement"] == pytest.approx(0.16)
+
+
+def test_metrics_include_paired_confidence_intervals_and_calibration():
+    y = np.array([1, 0] * 40)
+    p = np.array([0.8, 0.2] * 40)
+    baseline = np.full(80, 0.5)
+    metrics = _metrics(y, p, baseline)
+    assert metrics["accuracy"] == 1.0
+    assert metrics["accuracy_delta"] == 0.5
+    assert metrics["accuracy_delta_ci_95"][0] > 0
+    assert metrics["brier_improvement"] > 0
+    assert metrics["brier_improvement_ci_95"][0] > 0
+    assert metrics["expected_calibration_error"] < metrics["baseline_expected_calibration_error"]
+
+
+def test_cli_exposes_research_predict_and_report_only():
     parser = cli.build_parser()
     assert parser.parse_args(["predict", "--once"]).command == "predict"
+    assert parser.parse_args(["report"]).command == "report"
     with pytest.raises(SystemExit):
         parser.parse_args(["paper", "--once"])
-    assert not hasattr(model, "_consensus_backtest")
-    assert not hasattr(model, "_paper_gate")
-    assert not hasattr(model, "load_paper_manifest")
