@@ -210,7 +210,13 @@ def build_forward_report(path, output=None):
 
         if metrics["test_samples"] < 1000 or days < 30:
             status = "INSUFFICIENT_DATA"
-        elif metrics["brier_improvement_ci_95"] and metrics["brier_improvement_ci_95"][1] < 0:
+        elif (
+            (metrics["brier_improvement_ci_95"] and metrics["brier_improvement_ci_95"][1] < 0)
+            or (
+                metrics["calibration_error_improvement_ci_95"]
+                and metrics["calibration_error_improvement_ci_95"][1] < 0
+            )
+        ):
             status = "CALIBRATION_REGRESSION"
         elif (
             not metrics["accuracy_delta_ci_95"]
@@ -220,6 +226,8 @@ def build_forward_report(path, output=None):
         elif (
             not metrics["brier_improvement_ci_95"]
             or metrics["brier_improvement_ci_95"][0] < 0
+            or not metrics["calibration_error_improvement_ci_95"]
+            or metrics["calibration_error_improvement_ci_95"][0] < 0
         ):
             status = "CALIBRATION_NOT_CONFIRMED"
         elif days < 90:
