@@ -1,3 +1,5 @@
+<!-- Historical audit of the previous prototype. Its trading simulation is not part of the active prediction-only project. -->
+
 # 5 分钟纸面预测复核
 
 ## 2026-12-05 历史截点重放
