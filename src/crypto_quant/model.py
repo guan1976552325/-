@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import subprocess
 from pathlib import Path
 from uuid import uuid4
 
@@ -261,7 +262,22 @@ def _save_json(path, payload):
 
 def _code_version():
     from . import __version__
-    return os.environ.get("GITHUB_SHA") or os.environ.get("CRYPTO_QUANT_GIT_SHA") or __version__
+    supplied = os.environ.get("GITHUB_SHA") or os.environ.get("CRYPTO_QUANT_GIT_SHA")
+    if supplied:
+        return supplied
+    repository = Path(__file__).resolve().parents[2]
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repository,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=2,
+        )
+        return result.stdout.strip() or __version__
+    except (OSError, subprocess.SubprocessError):
+        return __version__
 
 
 def hash_ohlcv(candles):
