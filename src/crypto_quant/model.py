@@ -114,7 +114,7 @@ def _expected_calibration_error(y, probabilities, bins=10):
 def _block_bootstrap_intervals(y, probabilities, baseline_probabilities):
     count = len(y)
     if count < 30:
-        return None, None
+        return None, None, None
     rng = np.random.default_rng(42)
     block_size = min(BOOTSTRAP_BLOCK_BARS, count)
     blocks = int(np.ceil(count / block_size))
@@ -124,6 +124,7 @@ def _block_bootstrap_intervals(y, probabilities, baseline_probabilities):
     baseline_brier = (baseline_probabilities - y) ** 2
     accuracy_deltas = np.empty(BOOTSTRAP_RESAMPLES)
     brier_improvements = np.empty(BOOTSTRAP_RESAMPLES)
+    calibration_improvements = np.empty(BOOTSTRAP_RESAMPLES)
 
     for sample in range(BOOTSTRAP_RESAMPLES):
         starts = rng.integers(0, count, size=blocks)
@@ -136,10 +137,15 @@ def _block_bootstrap_intervals(y, probabilities, baseline_probabilities):
         brier_improvements[sample] = (
             baseline_brier[indices].mean() - model_brier[indices].mean()
         )
+        calibration_improvements[sample] = (
+            _expected_calibration_error(y[indices], baseline_probabilities[indices])
+            - _expected_calibration_error(y[indices], probabilities[indices])
+        )
 
     return (
         [float(value) for value in np.quantile(accuracy_deltas, [0.025, 0.975])],
         [float(value) for value in np.quantile(brier_improvements, [0.025, 0.975])],
+        [float(value) for value in np.quantile(calibration_improvements, [0.025, 0.975])],
     )
 
 
@@ -157,7 +163,11 @@ def _metrics(y_true, probabilities, baseline_probabilities):
     baseline_accuracy = float(accuracy_score(y, baseline_predictions)) if len(y) else None
     brier = float(np.mean((p - y) ** 2)) if len(y) else None
     baseline_brier = float(np.mean((baseline - y) ** 2)) if len(y) else None
-    accuracy_delta_ci, brier_improvement_ci = _block_bootstrap_intervals(y, p, baseline)
+    (
+        accuracy_delta_ci,
+        brier_improvement_ci,
+        calibration_improvement_ci,
+    ) = _block_bootstrap_intervals(y, p, baseline)
     accuracy_successes = int(np.sum(predictions == y))
     return {
         "test_bars": total,
@@ -183,6 +193,11 @@ def _metrics(y_true, probabilities, baseline_probabilities):
         "brier_improvement_ci_95": brier_improvement_ci,
         "expected_calibration_error": _expected_calibration_error(y, p),
         "baseline_expected_calibration_error": _expected_calibration_error(y, baseline),
+        "calibration_error_improvement": (
+            _expected_calibration_error(y, baseline) - _expected_calibration_error(y, p)
+            if len(y) else None
+        ),
+        "calibration_error_improvement_ci_95": calibration_improvement_ci,
         "roc_auc": float(roc_auc_score(y, p)) if both_classes else None,
     }
 
@@ -401,7 +416,7 @@ def _evaluate_target(
         "report": {
             "models": model_reports,
             "ensemble": {
-                **ensemble_reports,
+                "walk_forward_metrics": ensemble_reports,
                 "latest_up_probability": latest_probability,
                 "latest_down_probability": 1.0 - latest_probability,
                 "latest_baseline_up_probability": final_prior,
@@ -551,9 +566,11 @@ def run_multi_symbol_research(
 
 
 def load_model_manifest(model_dir, symbol, model_version=None):
-    pointer = _manifest_path(model_dir, symbol).read_text(encoding="utf-8")
     if model_version is None:
-        model_version = json.loads(pointer)["model_version"]
+        pointer_path = _manifest_path(model_dir, symbol)
+        if not pointer_path.exists():
+            raise ValueError(f"{symbol}: train a frozen model version before predicting")
+        model_version = json.loads(pointer_path.read_text(encoding="utf-8"))["model_version"]
     path = _manifest_path(model_dir, symbol, model_version)
     if not path.exists():
         raise ValueError(f"{symbol}: model manifest {model_version} was not found")
