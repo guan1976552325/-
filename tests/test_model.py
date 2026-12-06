@@ -65,7 +65,7 @@ def test_multi_asset_walk_forward_creates_frozen_auditable_models(tmp_path):
     prediction = predict_latest_from_artifacts(btc, "BTC/USDT", model_bundle=bundle)
     assert prediction["symbol"] == "BTC/USDT"
     assert prediction["model_version"] == version
-    assert prediction["combined_signal"] in {"UP", "DOWN", "MIXED"}
+    assert "combined_signal" not in prediction
     assert len(prediction["training_data_hash"]) == 64
     assert len(prediction["prediction_data_hash"]) == 64
     assert prediction["market_regime"]["volatility_regime"] in {"LOW", "MID", "HIGH"}
