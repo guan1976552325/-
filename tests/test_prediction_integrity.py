@@ -127,6 +127,7 @@ def test_sqlite_ledger_deduplicates_and_scores_each_target_independently(tmp_pat
         "close": [101.0, 103.0],
         "volume": [10.0, 12.0],
     })
+    assert score_pending_predictions(path, "BTC/USDT", candles.iloc[:1]) == 0
     assert score_pending_predictions(path, "BTC/USDT", candles) == 1
     with sqlite3.connect(path) as connection:
         actuals = dict(connection.execute(
@@ -156,22 +157,41 @@ def test_forward_report_has_symbol_target_model_month_and_regime_groups(tmp_path
         )
         for i in range(40)
     ]
-    assert record_predictions(path, rows) == 40
-    assert score_pending_predictions(path, "BTC/USDT", candles) == 40
+    second_version = [
+        {
+            **row,
+            "model_version": "frozen-v2",
+            "validation_id": "frozen-v2",
+            "observed_at": (candles.timestamp.iloc[i + 1] + data.FIVE_MINUTES).isoformat(),
+            "probability_up": 0.3,
+            "predicted_direction": "DOWN",
+            "signal": "DOWN",
+        }
+        for i, row in enumerate(rows)
+    ]
+    all_rows = rows + second_version
+    assert record_predictions(path, all_rows) == 80
+    assert score_pending_predictions(path, "BTC/USDT", candles) == 80
 
     output = tmp_path / "forward_report.json"
     report = build_forward_report(path, output)
     assert output.exists()
     assert report["primary_target"] == "next_candle_color"
-    assert report["acceptance_by_symbol"]["BTC/USDT"]["status"] == "INSUFFICIENT_DATA"
+    acceptance = report["acceptance_by_symbol"]["BTC/USDT"]
+    assert acceptance["status"] == "INSUFFICIENT_DATA"
+    assert acceptance["latest_model_version"] == "frozen-v2"
+    assert set(acceptance["by_model_version"]) == {"frozen-v1", "frozen-v2"}
+    assert len(report["model_lineage"]) == 2
     assert any(item["grouping"] == "month_and_regime" for item in report["stratified_metrics"])
-    overall = next(
+    overall = [
         item for item in report["stratified_metrics"]
         if item["grouping"] == "overall" and item["symbol"] == "BTC/USDT"
-    )
-    assert overall["test_samples"] == 40
-    assert overall["accuracy_delta"] == pytest.approx(1.0)
-    assert overall["brier_improvement"] == pytest.approx(0.27)
+    ]
+    assert {item["model_version"] for item in overall} == {"frozen-v1", "frozen-v2"}
+    assert {item["test_samples"] for item in overall} == {40}
+    good_version = next(item for item in overall if item["model_version"] == "frozen-v1")
+    assert good_version["accuracy_delta"] == pytest.approx(1.0)
+    assert good_version["brier_improvement"] == pytest.approx(0.27)
 
 
 def test_metrics_include_paired_confidence_intervals_and_calibration():
