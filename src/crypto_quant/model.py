@@ -341,12 +341,16 @@ def _evaluate_target(
             valid = test[FEATURE_COLUMNS].dropna()
             if not valid.empty:
                 part.loc[valid.index, "probability"] = fitted.predict_proba(valid)[:, 1]
+            fold_training_hash = hash_ohlcv(candles.loc[train_features.index])
+            part["fold"] = fold + 1
+            part["fold_training_data_hash"] = fold_training_hash
             fold_metrics = _metrics(
                 part["target"], part["probability"], part["baseline_probability"]
             )
             fold_reports.append({
                 "fold": fold + 1,
                 "training_up_rate": training_prior,
+                "fold_training_data_hash": fold_training_hash,
                 **fold_metrics,
             })
             oof_parts.append(part)
@@ -510,6 +514,9 @@ def run_multi_symbol_research(
                 audit["month"] = pd.to_datetime(audit["timestamp"], utc=True).dt.strftime("%Y-%m")
                 audit["probability_up"] = audit["probability"]
                 audit["baseline_probability_up"] = audit["baseline_probability"]
+                audit["baseline_direction"] = np.where(
+                    audit["baseline_probability"] >= 0.5, "UP", "DOWN"
+                )
                 audit["predicted_direction"] = np.where(
                     np.isfinite(audit["probability"]),
                     np.where(audit["probability"] >= 0.5, "UP", "DOWN"),
@@ -524,10 +531,10 @@ def run_multi_symbol_research(
                 audit["code_version"] = code_version
                 audit_rows.append(audit[[
                     "symbol", "target_name", "model", "model_version", "validation_id",
-                    "timestamp", "month", "probability_up", "baseline_probability_up",
-                    "predicted_direction", "actual_direction", "target",
+                    "timestamp", "month", "fold", "probability_up", "baseline_probability_up",
+                    "baseline_direction", "predicted_direction", "actual_direction", "target",
                     "trend_regime", "volatility_regime", "market_regime",
-                    "training_data_hash", "code_version",
+                    "fold_training_data_hash", "training_data_hash", "code_version",
                 ]])
             target_metadata[target] = {
                 "training_up_rate": evaluated["training_up_rate"],
@@ -712,7 +719,6 @@ def predict_latest_from_artifacts(
         latest[primary_artifact["feature_columns"]],
         primary_artifact["regime_thresholds"],
     ).iloc[0].to_dict()
-    directions = [predictions[target]["predicted_direction"] for target in manifest["targets"]]
     predictions.update({
         "symbol": symbol,
         "candle_timestamp": candle_open.isoformat(),
@@ -727,8 +733,5 @@ def predict_latest_from_artifacts(
         "training_first_open": manifest["training_first_open"],
         "trained_through": manifest["trained_through"],
         "market_regime": regimes,
-        "combined_signal": (
-            directions[0] if len(set(directions)) == 1 else "MIXED"
-        ),
     })
     return predictions
