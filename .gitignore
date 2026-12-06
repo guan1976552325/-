@@ -9,3 +9,8 @@ models/*.joblib
 results/*.json
 results/predictions.csv
 results/predictions.csv.lock
+
+# Durable local forward-prediction ledger
+results/*.sqlite
+results/*.sqlite-shm
+results/*.sqlite-wal
