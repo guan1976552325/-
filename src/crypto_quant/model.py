@@ -112,13 +112,11 @@ def _expected_calibration_error(y, probabilities, bins=10):
     return float(error)
 
 
-def _block_bootstrap_intervals(y, probabilities, baseline_probabilities):
+def _block_bootstrap_intervals(y, probabilities, baseline_probabilities, timestamps=None):
     count = len(y)
     if count < 30:
         return None, None, None
     rng = np.random.default_rng(42)
-    block_size = min(BOOTSTRAP_BLOCK_BARS, count)
-    blocks = int(np.ceil(count / block_size))
     model_correct = (probabilities >= 0.5) == y
     baseline_correct = (baseline_probabilities >= 0.5) == y
     model_brier = (probabilities - y) ** 2
@@ -127,11 +125,31 @@ def _block_bootstrap_intervals(y, probabilities, baseline_probabilities):
     brier_improvements = np.empty(BOOTSTRAP_RESAMPLES)
     calibration_improvements = np.empty(BOOTSTRAP_RESAMPLES)
 
+    if timestamps is None:
+        block_size = min(BOOTSTRAP_BLOCK_BARS, count)
+        windows = [
+            (start + np.arange(block_size)) % count
+            for start in range(count)
+        ]
+    else:
+        time_values = pd.to_datetime(timestamps, utc=True).asi8
+        breaks = np.flatnonzero(np.diff(time_values) != FIVE_MINUTES.value) + 1
+        segments = np.split(np.arange(count), breaks)
+        longest_run = max((len(segment) for segment in segments), default=1)
+        block_size = min(BOOTSTRAP_BLOCK_BARS, longest_run)
+        windows = [
+            segment[start:start + block_size]
+            for segment in segments
+            for start in range(max(0, len(segment) - block_size + 1))
+        ]
+        if not windows:
+            windows = [segment[start:start + 1] for segment in segments for start in range(len(segment))]
+
     for sample in range(BOOTSTRAP_RESAMPLES):
-        starts = rng.integers(0, count, size=blocks)
-        indices = np.concatenate([
-            (start + np.arange(block_size)) % count for start in starts
-        ])[:count]
+        selected = []
+        while len(selected) < count:
+            selected.extend(windows[int(rng.integers(0, len(windows)))])
+        indices = np.asarray(selected[:count], dtype=int)
         accuracy_deltas[sample] = (
             model_correct[indices].mean() - baseline_correct[indices].mean()
         )
@@ -150,13 +168,19 @@ def _block_bootstrap_intervals(y, probabilities, baseline_probabilities):
     )
 
 
-def _metrics(y_true, probabilities, baseline_probabilities):
+def _metrics(y_true, probabilities, baseline_probabilities, timestamps=None):
     y = np.asarray(y_true, dtype=float)
     p = np.asarray(probabilities, dtype=float)
     baseline = np.asarray(baseline_probabilities, dtype=float)
     valid = np.isfinite(y) & np.isfinite(p) & np.isfinite(baseline)
     total = len(y)
+    if timestamps is not None:
+        times = pd.to_datetime(timestamps, utc=True)
+        times = times[valid]
     y, p, baseline = y[valid].astype(int), p[valid], baseline[valid]
+    if timestamps is not None:
+        order = np.argsort(times.asi8)
+        y, p, baseline, times = y[order], p[order], baseline[order], times[order]
     predictions = p >= 0.5
     baseline_predictions = baseline >= 0.5
     both_classes = len(np.unique(y)) == 2
@@ -168,7 +192,7 @@ def _metrics(y_true, probabilities, baseline_probabilities):
         accuracy_delta_ci,
         brier_improvement_ci,
         calibration_improvement_ci,
-    ) = _block_bootstrap_intervals(y, p, baseline)
+    ) = _block_bootstrap_intervals(y, p, baseline, times if timestamps is not None else None)
     accuracy_successes = int(np.sum(predictions == y))
     return {
         "test_bars": total,
@@ -211,7 +235,9 @@ def _group_metrics(oof, columns):
         if not isinstance(keys, tuple):
             keys = (keys,)
         key = "|".join(str(value) for value in keys)
-        result[key] = _metrics(rows["target"], rows["probability"], rows["baseline_probability"])
+        result[key] = _metrics(
+            rows["target"], rows["probability"], rows["baseline_probability"], rows["timestamp"]
+        )
     return result
 
 
@@ -219,7 +245,9 @@ def _prediction_reports(oof):
     frame = oof.copy()
     frame["month"] = pd.to_datetime(frame["timestamp"], utc=True).dt.strftime("%Y-%m")
     return {
-        "overall": _metrics(frame["target"], frame["probability"], frame["baseline_probability"]),
+        "overall": _metrics(
+            frame["target"], frame["probability"], frame["baseline_probability"], frame["timestamp"]
+        ),
         "by_month": _group_metrics(frame, ["month"]),
         "by_trend_regime": _group_metrics(frame, ["trend_regime"]),
         "by_volatility_regime": _group_metrics(frame, ["volatility_regime"]),
