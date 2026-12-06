@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools==75.8.0", "wheel==0.45.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crypto-quant-lab"
+version = "0.3.1"
+description = "Prediction-only multi-asset cryptocurrency five-minute direction research."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "ccxt==4.4.99",
+  "filelock==3.18.0",
+  "numpy==1.26.4",
+  "pandas==2.2.3",
+  "scikit-learn==1.6.1",
+  "scipy==1.15.2",
+  "threadpoolctl==3.8.0",
+  "joblib==1.4.2"
+]
+
+[project.optional-dependencies]
+dev = ["pytest==8.3.5"]
+
+[project.scripts]
+crypto-quant = "crypto_quant.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
