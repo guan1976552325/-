@@ -144,16 +144,17 @@ def _metric_rows(frame, group_columns, grouping):
 
 
 def build_forward_report(path, output=None):
-    """Build monthly, regime and month-by-regime metrics from the durable ledger."""
+    """Build version-isolated monthly, regime and forward-acceptance reports."""
     initialize_ledger(path)
     with _connect(path) as connection:
         rows = connection.execute(
-            """SELECT symbol, target, model, candle_timestamp, target_close_time,
-                      probability_up, baseline_probability_up, actual_label,
-                      trend_regime, volatility_regime, market_regime
+            """SELECT symbol, target, model, model_version, validation_id, observed_at,
+                      candle_timestamp, target_close_time, probability_up,
+                      baseline_probability_up, actual_label, trend_regime,
+                      volatility_regime, market_regime, training_data_hash, code_version
                FROM predictions
                WHERE actual_label IS NOT NULL
-               ORDER BY symbol, target, model, candle_timestamp"""
+               ORDER BY symbol, target, model, model_version, candle_timestamp"""
         ).fetchall()
         lineage_rows = connection.execute(
             """SELECT symbol, target, model, model_version, validation_id,
@@ -168,19 +169,21 @@ def build_forward_report(path, output=None):
                       COUNT(*) AS prediction_rows,
                       COUNT(DISTINCT prediction_data_hash) AS unique_prediction_data_hashes
                FROM predictions
-               GROUP BY symbol, target, model, model_version"""
+               GROUP BY symbol, target, model, model_version
+               ORDER BY symbol, target, model, model_version"""
         ).fetchall()
 
     columns = [
-        "symbol", "target", "model", "candle_timestamp", "target_close_time",
-        "probability_up", "baseline_probability_up", "actual_label",
-        "trend_regime", "volatility_regime", "market_regime",
+        "symbol", "target", "model", "model_version", "validation_id", "observed_at",
+        "candle_timestamp", "target_close_time", "probability_up",
+        "baseline_probability_up", "actual_label", "trend_regime",
+        "volatility_regime", "market_regime", "training_data_hash", "code_version",
     ]
     frame = pd.DataFrame([dict(row) for row in rows], columns=columns)
     stratified = []
     if not frame.empty:
         frame["month"] = pd.to_datetime(frame["candle_timestamp"], utc=True).dt.strftime("%Y-%m")
-        base = ["symbol", "target", "model"]
+        base = ["symbol", "target", "model", "model_version"]
         stratified.extend(_metric_rows(
             frame, base + ["month", "trend_regime", "volatility_regime", "market_regime"],
             "month_and_regime",
@@ -191,13 +194,13 @@ def build_forward_report(path, output=None):
         ))
         stratified.extend(_metric_rows(frame, base, "overall"))
 
-    acceptance = {}
-    for symbol in ("BTC/USDT", "ETH/USDT", "SOL/USDT"):
-        subset = frame.loc[
-            (frame["symbol"] == symbol)
-            & (frame["target"] == PRIMARY_TARGET)
-            & (frame["model"] == "ensemble")
-        ] if not frame.empty else frame
+    required_regimes = [
+        f"{trend}_{volatility}"
+        for trend in ("UP", "DOWN", "RANGE")
+        for volatility in ("LOW", "MID", "HIGH")
+    ]
+
+    def acceptance_for_version(subset, version):
         metrics = _metrics(
             subset["actual_label"] if not subset.empty else [],
             subset["probability_up"] if not subset.empty else [],
@@ -212,11 +215,6 @@ def build_forward_report(path, output=None):
         regime_counts = (
             subset.groupby("market_regime").size().to_dict() if not subset.empty else {}
         )
-        required_regimes = [
-            f"{trend}_{volatility}"
-            for trend in ("UP", "DOWN", "RANGE")
-            for volatility in ("LOW", "MID", "HIGH")
-        ]
         under_sampled = {
             regime: int(regime_counts.get(regime, 0))
             for regime in required_regimes
@@ -252,7 +250,8 @@ def build_forward_report(path, output=None):
         else:
             status = "STABLE_POSITIVE_INCREMENT"
 
-        acceptance[symbol] = {
+        return {
+            "model_version": version,
             "primary_target": PRIMARY_TARGET,
             "model": "ensemble",
             "status": status,
@@ -265,13 +264,35 @@ def build_forward_report(path, output=None):
             "regimes_below_200_samples": under_sampled,
         }
 
+    acceptance = {}
+    for symbol in ("BTC/USDT", "ETH/USDT", "SOL/USDT"):
+        subset = frame.loc[
+            (frame["symbol"] == symbol)
+            & (frame["target"] == PRIMARY_TARGET)
+            & (frame["model"] == "ensemble")
+        ] if not frame.empty else frame
+        by_version = {}
+        latest_version = None
+        if not subset.empty:
+            for version, version_rows in subset.groupby("model_version", sort=False):
+                by_version[version] = acceptance_for_version(version_rows, version)
+            latest_version = (
+                subset.sort_values("observed_at").iloc[-1]["model_version"]
+            )
+        latest = by_version.get(latest_version, acceptance_for_version(subset, None))
+        acceptance[symbol] = {
+            **latest,
+            "latest_model_version": latest_version,
+            "by_model_version": by_version,
+        }
+
     report = {
         "generated_at": pd.Timestamp.now(tz="UTC").isoformat(),
         "database": str(path),
         "primary_target": PRIMARY_TARGET,
+        "auxiliary_targets": [target for target in TARGETS if target != PRIMARY_TARGET],
         "model_lineage": [dict(row) for row in lineage_rows],
         "prediction_hash_coverage": [dict(row) for row in hash_counts],
-        "auxiliary_targets": [target for target in TARGETS if target != PRIMARY_TARGET],
         "confidence_interval_method": "95% circular moving-block bootstrap; 12-bar blocks; 400 resamples",
         "acceptance_minimums": {
             "initial_days": 30,
@@ -287,8 +308,7 @@ def build_forward_report(path, output=None):
         "stratified_metrics": stratified,
     }
     if output is not None:
-        output = Path(output)
-        with atomic_output_path(output) as temp:
+        with atomic_output_path(Path(output)) as temp:
             temp.write_text(
                 json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False),
                 encoding="utf-8",
