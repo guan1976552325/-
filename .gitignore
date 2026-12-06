@@ -14,3 +14,4 @@ results/predictions.csv.lock
 results/*.sqlite
 results/*.sqlite-shm
 results/*.sqlite-wal
+results/walk_forward_predictions.csv
