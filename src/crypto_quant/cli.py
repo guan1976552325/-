@@ -11,7 +11,6 @@ from .features import TARGETS
 from .ledger import build_forward_report, record_predictions, score_pending_predictions
 from .model import (
     MODEL_NAMES,
-    hash_ohlcv,
     load_prediction_bundle,
     predict_latest_from_artifacts,
     run_multi_symbol_research,
@@ -78,7 +77,7 @@ def build_parser():
     return parser
 
 
-def _prediction_history(symbol, model_dir, data_dir, bundle, cached, history_limit):
+def _prediction_history(symbol, data_dir, bundle, cached, history_limit):
     manifest = bundle["manifest"]
     first_open = pd.Timestamp(manifest["training_first_open"])
     model_version = manifest["model_version"]
@@ -107,7 +106,7 @@ def _prediction_history(symbol, model_dir, data_dir, bundle, cached, history_lim
     return history
 
 
-def _prediction_rows(prediction, observed_at, model_names):
+def _prediction_rows(prediction, observed_at):
     rows = []
     regime = prediction["market_regime"]
     seconds_after_close = max(
@@ -173,8 +172,7 @@ def _run_predict(args):
         for symbol in args.symbols:
             bundle = bundles[symbol]
             candles = _prediction_history(
-                symbol, args.model_dir, args.data_dir, bundle,
-                history.get(symbol), args.history_limit,
+                symbol, args.data_dir, bundle, history.get(symbol), args.history_limit,
             )
             history[symbol] = candles
             scored = score_pending_predictions(args.db, symbol, candles)
@@ -205,7 +203,7 @@ def _run_predict(args):
                 }, ensure_ascii=False))
                 continue
 
-            rows = _prediction_rows(prediction, observed_at, selected_models)
+            rows = _prediction_rows(prediction, observed_at)
             inserted = record_predictions(args.db, rows)
             if inserted:
                 print(json.dumps({
